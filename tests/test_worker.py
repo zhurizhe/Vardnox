@@ -4,11 +4,13 @@ import fcntl
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 
@@ -162,3 +164,26 @@ class WorkerTests(unittest.TestCase):
         self.cli("work", "--execute", "--once")
         self.assertEqual(self.status(pending)["result"], "done next")
         self.assertEqual(self.calls(), ["fail", "next"])
+
+    def test_scheduled_task_runs_once_and_advances(self):
+        schedule_id = int(self.cli("schedule", "add", "tick", "--every", "60"))
+        with closing(sqlite3.connect(self.home / "tasks/state.sqlite3")) as db:
+            db.execute("UPDATE schedules SET next_due=? WHERE id=?",
+                       (time.time() + 1, schedule_id))
+            db.commit()
+        worker = self.start()
+
+        def succeeded():
+            result = subprocess.run(self.cmd + ["status", "1"], env=self.env,
+                                    capture_output=True, text=True, timeout=10)
+            return result.returncode == 0 and json.loads(result.stdout)["status"] == "succeeded"
+
+        self.wait_for(succeeded)
+        self.assertEqual(self.calls(), ["tick"])
+        self.assertEqual(self.status("1")["result"], "done tick")
+        row = json.loads(self.cli("schedule", "list"))[0]
+        self.assertGreater(row["next_due"], time.time())
+        self.assertIsNotNone(row["last_enqueued"])
+        time.sleep(2.3)  # One idle poll must not materialize the schedule again.
+        self.assertEqual(self.calls(), ["tick"])
+        self.assertIsNone(worker.poll())

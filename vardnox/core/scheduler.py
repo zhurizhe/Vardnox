@@ -26,7 +26,9 @@ def work(home: Path, state: State, load_harness: HarnessLoader, *, once: bool) -
             elif config.get("harness") != binding:
                 raise RuntimeError("Harness configuration changed. Restart the worker.")
             harness.check()
-            job = state.claim(time.time())
+            now = time.time()
+            state.materialize(now)
+            job = state.claim(now)
             if job is not None:
                 execute(home, state, harness, job, timeout, lock_fd=lock.fileno())
             if once:

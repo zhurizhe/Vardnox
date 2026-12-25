@@ -53,12 +53,14 @@ executable = "codex"
 
 | 模块 | 已实现的边界 |
 | --- | --- |
-| Gateway | `core/gateway.py` 提供本地 CLI，支持初始化（含首次 Harness 检测）、预览、入队、查询、取消和启动工作进程 |
-| Scheduler | `core/scheduler.py` 以文件锁限制每个数据目录只有一个工作进程。按到期时间、ID 顺序串行领取，空闲时每两秒检查一次 |
+| Gateway | `core/gateway.py` 提供本地 CLI，支持初始化（含首次 Harness 检测）、预览、入队、查询、取消、周期规则管理和 systemd 服务管理，以及启动工作进程 |
+| Scheduler | `core/scheduler.py` 以文件锁限制每个数据目录只有一个工作进程。每轮先把到期周期规则物化为任务，再按到期时间、ID 顺序串行领取；空闲时每两秒检查一次 |
+| Schedule | `core/schedule.py` 解析 5 段 cron（本地时区、分钟粒度）和 `--every` 间隔，计算下一次到期时间并合并错过的触发 |
+| Service | `core/service.py` 生成并管理 systemd 用户单元，`install` 校验执行开关、写入单元、执行 `daemon-reload` 和 `enable --now`，失败时回滚 |
 | Governance | `core/governance.py` 每次领取前检查执行开关及超时，执行前加载当前宪法、身份、用户资料和目标 |
 | Memory | `core/memory.py` 读取用户维护的 MEMORY.md。回复只进入任务记录，不自动写成长期记忆 |
 | Supervisor | `core/supervisor.py` 通过 `Harness.run(prompt, workspace, timeout, lock_fd=...)` 调用适配器，记录结果或中断 |
-| State | `core/state.py` 用 SQLite 持久化任务、到期时间、开始与结束时间、状态、回复和错误 |
+| State | `core/state.py` 用 SQLite 持久化任务、到期时间、开始与结束时间、状态、回复、错误以及周期规则 |
 
 适配器 `editions/codex.py` 将提示词写入标准输入，使用临时会话和只读沙箱，
 从临时文件读取最终回复。超时或操作员中断时终止子进程组。没有自动重试。
@@ -110,6 +112,42 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 不要单独强制杀死等待进程或删除锁文件。若工作进程已被 SIGKILL，
 由工作进程管理的超时也已停止，旧调用可能需要人工终止。
 
+### 周期调度
+
+周期规则保存在 SQLite 的 `schedules` 表中，与任务共用同一队列和单 worker。
+
+- `vardnox schedule add TASK --every SECONDS`：间隔 60 至 31536000 秒，按原始节拍对齐推进。
+- `vardnox schedule add TASK --cron "M H DOM MON DOW"`：5 段 cron，服务器本地时区、分钟粒度；
+  日期与星期同时受限时按标准 cron 的 OR 规则匹配；不支持名称和秒字段。
+- `vardnox schedule list` 输出 JSON；`schedule pause/resume/remove ID` 管理规则。
+  `resume` 从当前时间重新计算下一次触发，暂停期间不补跑。
+- worker 每轮调用 `State.materialize(now)`：到期且启用的规则各生成一条 `queued` 任务
+  （`due = now`），记录 `last_enqueued`，并把 `next_due` 推进到未来。
+  停止或忙碌期间错过的多次触发最多合并为一次立即执行，不会补跑多次。
+- 夏令时切换时段按本地墙上时间计算，可能出现一次跳过或重复，不做额外补偿。
+- 周期任务失败后遵循与手工任务相同的失败路径；规则保持启用，下一次到期仍会入队。
+  完整策略见[失败策略（草稿）](failure-policy.zh-CN.md)。
+
+### 系统服务（systemd 用户服务）
+
+`vardnox service install|status|uninstall` 管理 `~/.config/systemd/user/vardnox.service`
+（遵循 `XDG_CONFIG_HOME`）。仅支持带 systemd 的 Linux；macOS 无 systemd 时 `install` 报错退出。
+
+- `install` 要求 `config.toml` 中 `execution_enabled = true`、`timeout_seconds` 合法且 Harness 预检通过，
+  否则拒绝且不写文件。生成单元后依次执行 `systemctl --user daemon-reload` 和
+  `systemctl --user enable --now vardnox.service`；任一步失败会恢复原单元并重新 `daemon-reload`。
+- 单元使用 `Restart=on-failure`、`RestartSec=30`、`StartLimitIntervalSec=600`、
+  `StartLimitBurst=5`，`WantedBy=default.target`，`WorkingDirectory` 为 `<home>/workspaces`，
+  并记录安装时的 `PATH`。通过安装后的 `vardnox` 命令调用时 `ExecStart` 指向该命令；
+  通过源码运行时回退为 `python -m vardnox` 并写入 `PYTHONPATH`。
+- 不会覆盖非 Vardnox 管理的同名单元文件；`uninstall` 只删除带管理标记的单元，
+  先 `disable --now` 再删除并 `daemon-reload`。
+- 用户级服务开机自启需 `loginctl enable-linger <user>`。日志使用
+  `journalctl --user -u vardnox.service`。单元文件不在数据目录内，迁移后需在目标机重新执行
+  `service install`。
+- 测试用本地替身 `systemctl` 验证单元内容、调用序列、拒绝与回滚；Linux 真机上的
+  systemd 行为尚未实测。
+
 ## 用户数据与迁移
 
 ```text
@@ -143,9 +181,10 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 
 - 本地单用户、可信目录。任务、回复和记忆明文存储。宪法作为提示词传入，硬限制只有程序实际检查和 Harness 实际执行的部分。只读参数无法替代对原生工具、钩子及数据外发的审查。
 - 预览展示 Vardnox 拼接的文本。入队后若资料发生变化，执行时使用新内容。Harness 还可能添加自身上下文。
-- 只支持立即与延迟一次性任务。前台常驻需要保持进程运行。未安装系统服务，未接入 Web、消息渠道、浏览器、周期任务或跨会话恢复。实际费用和剩余额度未知。
-- 安装脚本面向 macOS/Linux 的 POSIX shell，当前仅在 macOS 验证；Linux 与 Windows 未验证。
-- 本会话任务 2 已在当时版本完成一次 GPT-6 Luna / low 真实调用，回复 VARDNOX_OK 并落库，worker 耗时 15.25 秒。其后的错误分类、等待进程、预检清理、安装与首次设置改动已离线验证，当前版本尚未再次执行真实调用。实际额度消耗未知。
+- 支持立即、延迟一次性任务和周期规则（`--every` 或 5 段 cron）。worker 为前台常驻进程；Linux 上可用 `service install` 安装 systemd 用户服务，macOS 与无 systemd 环境需自行保持进程运行。未接入 Web、消息渠道、浏览器或跨会话恢复。实际费用和剩余额度未知。
+- 安装脚本面向 macOS/Linux 的 POSIX shell，当前仅在 macOS 验证；Linux 与 Windows 未验证。systemd 服务管理与失败策略目前只在 macOS 上用本地替身验证，Linux 真机行为待实测。
+- 失败策略草稿见 [failure-policy.zh-CN.md](failure-policy.zh-CN.md)；其中重启上限、错过合并等默认值待确认，通知渠道与额度上限尚未实现。
+- 本会话任务 2 已在当时版本完成一次 GPT-6 Luna / low 真实调用，回复 VARDNOX_OK 并落库，worker 耗时 15.25 秒。其后的错误分类、等待进程、预检清理、安装与首次设置、周期调度与服务管理改动已离线验证，当前版本尚未再次执行真实调用。实际额度消耗未知。
 
 ## 后续设计（尚未实现）
 

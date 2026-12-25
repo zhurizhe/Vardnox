@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from .errors import HINTS
+from .schedule import advance_due, initial_due
 
 
 class State:
@@ -16,6 +17,13 @@ class State:
                 id INTEGER PRIMARY KEY, task TEXT NOT NULL, due REAL NOT NULL,
                 status TEXT NOT NULL DEFAULT 'queued', started REAL, finished REAL,
                 result TEXT, error TEXT, error_code TEXT
+            )
+        """)
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS schedules (
+                id INTEGER PRIMARY KEY, task TEXT NOT NULL, kind TEXT NOT NULL,
+                spec TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                next_due REAL NOT NULL, last_enqueued REAL, created REAL NOT NULL
             )
         """)
         # Serialize upgrades when two CLI processes open a legacy home together.
@@ -41,6 +49,59 @@ class State:
         """, (time.time(), task_id))
         if not cur.rowcount:
             raise ValueError("Task missing or no longer queued")
+
+    def add_schedule(self, task: str, kind: str, spec: str, next_due: float) -> int:
+        if not task.strip():
+            raise ValueError("Empty task")
+        cur = self.db.execute(
+            "INSERT INTO schedules(task, kind, spec, next_due, created) VALUES (?, ?, ?, ?, ?)",
+            (task, kind, spec, next_due, time.time()),
+        )
+        return cur.lastrowid
+
+    def list_schedules(self) -> list[dict]:
+        rows = self.db.execute("SELECT * FROM schedules ORDER BY id")
+        return [{**dict(row), "enabled": bool(row["enabled"])} for row in rows]
+
+    def pause_schedule(self, schedule_id: int) -> None:
+        cur = self.db.execute(
+            "UPDATE schedules SET enabled=0 WHERE id=? AND enabled=1", (schedule_id,))
+        if not cur.rowcount:
+            raise ValueError("Schedule missing or already paused")
+
+    def resume_schedule(self, schedule_id: int, now: float) -> None:
+        row = self.db.execute(
+            "SELECT kind, spec FROM schedules WHERE id=? AND enabled=0", (schedule_id,)).fetchone()
+        if row is None:
+            raise ValueError("Schedule missing or already enabled")
+        next_due = initial_due(row["kind"], row["spec"], now)
+        self.db.execute(
+            "UPDATE schedules SET enabled=1, next_due=? WHERE id=?", (next_due, schedule_id))
+
+    def remove_schedule(self, schedule_id: int) -> None:
+        cur = self.db.execute("DELETE FROM schedules WHERE id=?", (schedule_id,))
+        if not cur.rowcount:
+            raise ValueError("Unknown schedule")
+
+    def materialize(self, now: float) -> list[int]:
+        """Turn due schedules into queued tasks. Missed runs collapse into one."""
+        created = []
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            rows = self.db.execute("""
+                SELECT id, task, kind, spec, next_due FROM schedules
+                WHERE enabled=1 AND next_due<=? ORDER BY next_due, id
+            """, (now,)).fetchall()
+            for row in rows:
+                cur = self.db.execute(
+                    "INSERT INTO tasks(task, due) VALUES (?, ?)", (row["task"], now))
+                created.append(cur.lastrowid)
+                next_due = advance_due(row["kind"], row["spec"], row["next_due"], now)
+                self.db.execute(
+                    "UPDATE schedules SET last_enqueued=?, next_due=? WHERE id=?",
+                    (now, next_due, row["id"]),
+                )
+        return created
 
     def claim(self, now: float) -> sqlite3.Row | None:
         return self.db.execute("""

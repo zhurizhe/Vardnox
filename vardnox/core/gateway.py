@@ -9,7 +9,9 @@ from contextlib import closing
 from pathlib import Path
 
 from ..home import initialize
-from .governance import compose, read_config
+from . import service
+from .governance import compose, execution_timeout, read_config
+from .schedule import initial_due, normalize_cron, validate_every
 from .scheduler import work
 from .state import State
 from .supervisor import HarnessLoader
@@ -62,6 +64,25 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     queue.add_argument("--delay", type=int, default=0, help="seconds before eligible")
     commands.add_parser("status").add_argument("id", type=int, nargs="?")
     commands.add_parser("cancel").add_argument("id", type=int)
+    schedules = commands.add_parser("schedule", help="manage recurring tasks")
+    schedule_actions = schedules.add_subparsers(dest="schedule_command", required=True)
+    schedule_add = schedule_actions.add_parser("add", help="add a recurring task")
+    schedule_add.add_argument("task")
+    timing = schedule_add.add_mutually_exclusive_group(required=True)
+    timing.add_argument("--every", type=int, metavar="SECONDS",
+                        help="repeat every SECONDS (minimum 60)")
+    timing.add_argument("--cron", metavar="EXPR",
+                        help='5-field cron in local time, for example "0 9 * * *"')
+    schedule_actions.add_parser("list", help="list recurring tasks")
+    for action, help_text in (("pause", "pause a recurring task"),
+                              ("resume", "resume a recurring task"),
+                              ("remove", "remove a recurring task")):
+        schedule_actions.add_parser(action, help=help_text).add_argument("id", type=int)
+    services = commands.add_parser("service", help="manage the systemd user service")
+    service_actions = services.add_subparsers(dest="service_command", required=True)
+    service_actions.add_parser("install", help="install and start the user service")
+    service_actions.add_parser("status", help="show service state")
+    service_actions.add_parser("uninstall", help="stop and remove the user service")
     worker = commands.add_parser("work", help="run the foreground worker")
     worker.add_argument("--execute", action="store_true", required=True,
                         help="allow real harness calls, which can consume quota")
@@ -80,6 +101,22 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     if args.command == "preview":
         print(compose(home, args.task))
         return
+    if args.command == "service":
+        if args.service_command == "install":
+            config = read_config(home)
+            execution_timeout(config)
+            load_harness(config).check()
+            path = service.install(home, config)
+            print(f"Installed {path}")
+            print(f"Service {service.SERVICE_NAME} enabled and started.")
+            print("Check status: vardnox service status")
+            print("Logs: journalctl --user -u vardnox.service")
+            print("For startup without an active login session: loginctl enable-linger $USER")
+        elif args.service_command == "status":
+            print("\n".join(service.status()))
+        elif args.service_command == "uninstall":
+            print(f"Removed {service.uninstall()}")
+        return
 
     state = State(home)
     with closing(state.db):
@@ -91,5 +128,21 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
             print(json.dumps(state.status(args.id), ensure_ascii=False, indent=2))
         elif args.command == "cancel":
             state.cancel(args.id)
+        elif args.command == "schedule":
+            if args.schedule_command == "add":
+                if args.every is not None:
+                    kind, spec = "every", str(validate_every(args.every))
+                else:
+                    kind, spec = "cron", normalize_cron(args.cron)
+                due = initial_due(kind, spec, time.time())
+                print(state.add_schedule(args.task, kind, spec, due))
+            elif args.schedule_command == "list":
+                print(json.dumps(state.list_schedules(), ensure_ascii=False, indent=2))
+            elif args.schedule_command == "pause":
+                state.pause_schedule(args.id)
+            elif args.schedule_command == "resume":
+                state.resume_schedule(args.id, time.time())
+            elif args.schedule_command == "remove":
+                state.remove_schedule(args.id)
         elif args.command == "work":
             work(home, state, load_harness, once=args.once)

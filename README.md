@@ -61,6 +61,48 @@ describes the failure, `error_code` gives its category and `hint` suggests
 what to check. Older entries may have no category or hint. Inspect any
 partial work before resubmitting. Vardnox never retries automatically.
 
+## Recurring tasks
+
+Queue a task that the worker re-enqueues on a schedule:
+
+```sh
+vardnox schedule add "Summarize today's goals" --cron "0 9 * * *"
+vardnox schedule add "Check the queue" --every 3600
+vardnox schedule list
+vardnox schedule pause ID
+vardnox schedule resume ID
+vardnox schedule remove ID
+```
+
+`--every` accepts 60 to 31536000 seconds and keeps its original cadence.
+`--cron` accepts five fields (minute hour day month weekday) in the server's
+local time with one-minute resolution; day-of-month and weekday follow standard
+cron OR rules when both are restricted. Missed runs collapse into at most one
+immediate task when the worker resumes, then advance to the next future
+occurrence. Paused schedules are not materialized; resuming computes the next
+run from the current time. See the [failure policy draft](docs/failure-policy.zh-CN.md)
+for scheduling and failure behavior.
+
+## Run as a systemd user service
+
+On Linux with systemd, after enabling execution in `config.toml`:
+
+```sh
+vardnox service install
+vardnox service status
+vardnox service uninstall
+```
+
+`install` writes `~/.config/systemd/user/vardnox.service`, reloads systemd and
+enables and starts the unit. The unit runs `vardnox --home <home> work --execute`
+with `Restart=on-failure`, `RestartSec=30` and a start limit of 5 starts per
+10 minutes. `install` requires execution to be enabled and the harness preflight
+to pass, does not overwrite a unit it did not create, and rolls back on
+systemctl failure. To start at boot
+without an active login session, run `loginctl enable-linger $USER`. Logs are
+available with `journalctl --user -u vardnox.service`. Service management is
+systemd-only and not available on macOS.
+
 ## Configure and check the harness
 
 `init` writes these defaults to new `config.toml` files; when Codex is found
@@ -95,13 +137,14 @@ python3 -m vardnox work --execute --once
 
 This processes **at most one due task**. Omit `--once` for a serial foreground
 worker. A failed preflight leaves queued tasks untouched. Restart the worker
-after changing the harness or updating its executable. No service is installed. The included
+after changing the harness or updating its executable. On Linux, a systemd user
+service can keep the worker running. The included
 tests substitute a local executable for Codex. One earlier scaffold revision
 completed a live GPT-6 Luna / low task with the reply VARDNOX_OK in 15.25 seconds.
 Changes to diagnostics, the wait helper and preflight cleanup since that run
 have offline coverage. The current revision has not repeated the live test.
 
-[Project handoff / 工作交接](docs/handoff.zh-CN.md) · [Architecture / 架构](docs/architecture.zh-CN.md)
+[Project handoff / 工作交接](docs/handoff.zh-CN.md) · [Architecture / 架构](docs/architecture.zh-CN.md) · [Failure policy / 失败策略](docs/failure-policy.zh-CN.md)
 
 ## License
 
