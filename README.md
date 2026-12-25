@@ -6,10 +6,29 @@ A lightweight, always-on personal AI system.
 the queue, personal context and run history. Codex owns model selection,
 credentials and tools. No model calls are enabled by default.
 
+## Install
+
+On macOS or Linux with Python 3.11+ and SQLite 3.35+:
+
+```sh
+./scripts/install.sh
+vardnox init
+```
+
+The installer creates an isolated virtual environment under
+`~/.local/share/vardnox/venv`, installs this checkout with pip, and links the
+`vardnox` command into `~/.local/bin`. It never edits shell profiles, installs
+Codex or touches `~/.vardnox`. Set `PYTHON=/path/to/python3` to choose the
+interpreter or `VARDNOX_BIN_DIR` to change the link directory. Re-running the
+script upgrades the installed command and preserves your data. The package has
+no build or runtime dependencies, so `pip install .` also works offline in a
+clean virtual environment. `pipx install .` is an alternative when pipx is
+already available.
+
 ## Try it offline
 
-From this checkout on macOS or Linux, use Python 3.11+ with SQLite 3.35+.
-The runtime uses only the standard library. No installation is needed.
+You can also run directly from this checkout on macOS or Linux with Python
+3.11+ and SQLite 3.35+. The runtime uses only the standard library.
 
 ```sh
 python3 -m vardnox init
@@ -27,10 +46,15 @@ Codex CLI on PATH. That option uses your native Codex settings and can consume
 quota. The temporary home is removed after either run.
 
 `init` creates missing files under `~/.vardnox`. Set `VARDNOX_HOME` or
-pass `--home PATH` before the command to use another directory. Preview
-prints personal context to your terminal. Enqueue stores a task locally.
-`status` lists active tasks and the latest 30 entries. Use `status ID` to
-inspect a task or result, or `cancel ID` to cancel a queued task.
+pass `--home PATH` before the command to use another directory. On first run
+it checks for `codex` on PATH: if found, that absolute path is recorded in
+`config.toml`; if not, the config keeps `executable = "codex"` and `init`
+prints offline guidance. Use `vardnox init --harness-executable /path/to/codex`
+to choose another local executable on first setup. Re-running `init` preserves
+existing files, including `config.toml`. Preview prints personal context to
+your terminal. Enqueue stores a task locally. `status` lists active tasks and
+the latest 30 entries. Use `status ID` to inspect a task or result, or
+`cancel ID` to cancel a queued task.
 
 For a failed task, run `python3 -m vardnox status ID`. The `error` field
 describes the failure, `error_code` gives its category and `hint` suggests
@@ -39,8 +63,10 @@ partial work before resubmitting. Vardnox never retries automatically.
 
 ## Configure and check the harness
 
-`init` adds these defaults to new `config.toml` files. Older files without
-this table keep using Codex on PATH. Only the Codex adapter is available.
+`init` writes these defaults to new `config.toml` files; when Codex is found
+on PATH during first setup, `executable` records its absolute path instead.
+Older files without this table keep using Codex on PATH. Only the Codex
+adapter is available.
 
 ```toml
 [harness]
@@ -52,7 +78,8 @@ Use a trusted command on PATH or an absolute executable path without arguments.
 Run `python3 -m vardnox check` to check the local CLI version and required
 `exec --help` options. This works with execution disabled. It sends no task
 and does not test login, model access or quota. Offline commands still work
-without a harness installed.
+without a harness installed. To change the executable later, edit
+`[harness].executable` in `config.toml` and run `check` again.
 
 ## Run a real task
 

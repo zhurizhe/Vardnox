@@ -5,9 +5,33 @@
 核心不枚举供应商，也不按任务切换模型。用户通过 Harness 原生配置选择模型、
 凭据、工具和 MCP。当前只支持 Codex CLI。明确排除 Claude Code。
 
+## 安装与首次设置
+
+- 统一安装入口为 `scripts/install.sh`。脚本先检查 Python 3.11+ 与 SQLite 3.35+，
+  在 `${XDG_DATA_HOME:-~/.local/share}/vardnox/venv` 创建隔离虚拟环境，
+  用 pip 安装当前检出，并把 `vardnox` 命令链接到 `~/.local/bin/vardnox`
+  （可用 `VARDNOX_BIN_DIR` 修改）。脚本不修改 shell 配置、不安装或升级 Codex，
+  也不触碰 `~/.vardnox` 中的用户数据。重复执行会重新安装同一路径的 venv 并刷新链接，
+  保留既有数据。`PYTHON=/path/to/python3` 可指定解释器。
+- 构建后端为仓库内 `_build_backend.py`，`pyproject.toml` 声明 `requires = []`。
+  运行时与构建都不依赖第三方包，因此在无网络、无 setuptools 的干净 venv 中，
+  `pip install .` 与 `install.sh` 均可安装（`pipx install .` 亦可；pipx 首次
+  初始化自身环境时可能需要网络）。
+- 首次设置由 `vardnox init` 完成：首次创建 `config.toml` 时检测 PATH 上的
+  `codex`，找到则把绝对路径写入 `[harness].executable`，未找到则保留
+  `"codex"`（安装后可按 PATH 解析）并输出离线指引。
+  `vardnox init --harness-executable PATH` 可在首次设置时另选可信的本机可执行文件，
+  参数接受绝对路径或 PATH 上的命令名，记录为绝对路径。已有 `config.toml` 时
+  `init` 不覆盖配置，并拒绝该选项；稍后配置请直接编辑 `config.toml` 的
+  `[harness]` 表后运行 `check`。
+- `init` 输出列出新建文件、Harness 是否找到以及执行开关状态；真实执行始终默认关闭。
+- 已验证范围：macOS arm64 上 Python 3.11、3.13、3.15 的离线干净 venv 安装与
+  安装后入口运行（含 worker 执行本地替身并落库）；Linux 未验证。
+
 ## 指定并检查 Harness
 
-新实例的 `config.toml` 默认如下。已有配置不会被 `init` 覆盖。旧配置没有
+新实例的 `config.toml` 默认如下；首次设置检测到本机 Codex 时 `executable`
+记录其绝对路径，否则保留 `"codex"`。已有配置不会被 `init` 覆盖。旧配置没有
 `[harness]` 时沿用 PATH 上的 Codex。也可以把下面的表追加到旧配置末尾。
 
 ```toml
@@ -29,7 +53,7 @@ executable = "codex"
 
 | 模块 | 已实现的边界 |
 | --- | --- |
-| Gateway | `core/gateway.py` 提供本地 CLI，支持初始化、预览、入队、查询、取消和启动工作进程 |
+| Gateway | `core/gateway.py` 提供本地 CLI，支持初始化（含首次 Harness 检测）、预览、入队、查询、取消和启动工作进程 |
 | Scheduler | `core/scheduler.py` 以文件锁限制每个数据目录只有一个工作进程。按到期时间、ID 顺序串行领取，空闲时每两秒检查一次 |
 | Governance | `core/governance.py` 每次领取前检查执行开关及超时，执行前加载当前宪法、身份、用户资料和目标 |
 | Memory | `core/memory.py` 读取用户维护的 MEMORY.md。回复只进入任务记录，不自动写成长期记忆 |
@@ -120,10 +144,10 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 - 本地单用户、可信目录。任务、回复和记忆明文存储。宪法作为提示词传入，硬限制只有程序实际检查和 Harness 实际执行的部分。只读参数无法替代对原生工具、钩子及数据外发的审查。
 - 预览展示 Vardnox 拼接的文本。入队后若资料发生变化，执行时使用新内容。Harness 还可能添加自身上下文。
 - 只支持立即与延迟一次性任务。前台常驻需要保持进程运行。未安装系统服务，未接入 Web、消息渠道、浏览器、周期任务或跨会话恢复。实际费用和剩余额度未知。
-- 本会话任务 2 已在当时版本完成一次 GPT-6 Luna / low 真实调用，回复 VARDNOX_OK 并落库，worker 耗时 15.25 秒。其后的错误分类、等待进程和预检清理改动已离线验证，当前版本尚未再次执行真实调用。实际额度消耗未知。
+- 安装脚本面向 macOS/Linux 的 POSIX shell，当前仅在 macOS 验证；Linux 与 Windows 未验证。
+- 本会话任务 2 已在当时版本完成一次 GPT-6 Luna / low 真实调用，回复 VARDNOX_OK 并落库，worker 耗时 15.25 秒。其后的错误分类、等待进程、预检清理、安装与首次设置改动已离线验证，当前版本尚未再次执行真实调用。实际额度消耗未知。
 
 ## 后续设计（尚未实现）
 
-1. 统一安装入口。首次设置时才检测受支持的本机程序，允许复用、另选或稍后配置。未安装时提供指引，获得明确授权后才代为安装或升级。保留用户原有环境。
-2. 增加第二个适配器时复用相同的检查、执行接口及个人数据。候选包括 DeepSeek、Gemini 和 WorkBuddy，逐个验证非交互能力、模型配置和分发条件。每个实例只加载所选适配器。
-3. 拟提供 `harness list`、`harness status` 和 `harness switch`。切换前暂停领取，等当前任务完成或由用户中止。先验证新环境再保存绑定，失败时保留原配置。切换后由用户复核待执行任务再恢复，原生会话不承诺迁移。
+1. 增加第二个适配器时复用相同的检查、执行接口及个人数据。候选包括 DeepSeek、Gemini 和 WorkBuddy，逐个验证非交互能力、模型配置和分发条件。每个实例只加载所选适配器。
+2. 拟提供 `harness list`、`harness status` 和 `harness switch`。切换前暂停领取，等当前任务完成或由用户中止。先验证新环境再保存绑定，失败时保留原配置。切换后由用户复核待执行任务再恢复，原生会话不承诺迁移。

@@ -1,28 +1,74 @@
 """Portable user data. Native harness settings and credentials stay outside."""
 
+import json
+import os
+import shutil
 from pathlib import Path
 
+DEFAULT_HARNESS = "codex"
 
-def initialize(home: Path) -> None:
+
+def resolve_harness_executable(command: str) -> str:
+    """Validate an explicit local executable and return the absolute path to record."""
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("--harness-executable must be a nonempty string")
+    command = command.strip()
+    if "/" in command:
+        path = Path(command).expanduser()
+        if not path.is_absolute():
+            raise ValueError("Use an absolute path or a command on PATH for --harness-executable")
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError(f"Harness executable missing or not executable: {command}")
+        return str(path)
+    found = shutil.which(command)
+    if not found or not os.path.isfile(found):
+        raise ValueError(f"Harness executable missing or not executable: {command}")
+    return os.path.abspath(found)
+
+
+def _default_config(executable: str) -> str:
+    return (
+        "execution_enabled = false\n"
+        "timeout_seconds = 120\n\n"
+        "[harness]\n"
+        'name = "codex"\n'
+        f"executable = {json.dumps(executable)}\n"
+    )
+
+
+def initialize(home: Path, *, harness_executable: str | None = None) -> dict:
+    config_path = home / "config.toml"
+    executable = DEFAULT_HARNESS
+    if config_path.exists():
+        if harness_executable is not None:
+            raise ValueError("config.toml already exists; edit [harness] there instead")
+    elif harness_executable is not None:
+        executable = resolve_harness_executable(harness_executable)
+    else:
+        detected = shutil.which(DEFAULT_HARNESS)
+        if detected and os.path.isfile(detected):
+            executable = os.path.abspath(detected)
+
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     for name in ("constitution/domains", "identity", "memory", "goals", "tasks",
                  "workspaces", "skills", "runtime"):
         (home / name).mkdir(parents=True, exist_ok=True)
 
     defaults = {
-        "config.toml": (
-            'execution_enabled = false\ntimeout_seconds = 120\n\n'
-            '[harness]\nname = "codex"\nexecutable = "codex"\n'
-        ),
+        "config.toml": _default_config(executable),
         "constitution/CONSTITUTION.md": "Work only on the requested task. Report uncertainty.\n",
         "identity/IDENTITY.md": "You are my personal assistant.\n",
         "identity/USER.md": "",
         "goals/GOALS.md": "",
         "memory/MEMORY.md": "",
     }
+    created = []
     for name, content in defaults.items():
         try:
             with (home / name).open("x", encoding="utf-8") as file:
                 file.write(content)
         except FileExistsError:
             pass  # Re-initializing must preserve user edits.
+        else:
+            created.append(name)
+    return {"home": home, "created": created, "config_created": "config.toml" in created}

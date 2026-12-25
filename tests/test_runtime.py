@@ -37,8 +37,11 @@ pathlib.Path(args[args.index("--output-last-message")+1]).write_text("reply")
 """)
 
     def call(self, *args):
+        return self.call_home(self.home, *args)
+
+    def call_home(self, home, *args):
         with redirect_stdout(io.StringIO()) as out:
-            cli(load_harness, ["--home", str(self.home), *args])
+            cli(load_harness, ["--home", str(home), *args])
         return out.getvalue().strip()
 
     def stub(self, code, help_text="--ephemeral --sandbox --skip-git-repo-check --output-last-message"):
@@ -124,6 +127,61 @@ if sys.argv[1:] == ["exec", "--help"]:
         self.assertEqual(self.capture.read_text(), preview)
         self.assertEqual(self.status(key)["result"], "reply")
         self.assertEqual(self.status(key)["status"], "succeeded")
+
+    def test_init_without_codex_keeps_offline_commands_working(self):
+        fresh = self.home.parent / "fresh"
+        empty = self.home.parent / "empty"
+        empty.mkdir()
+        with patch.dict(os.environ, PATH=str(empty)):
+            output = self.call_home(fresh, "init")
+            self.assertIn("Harness: codex not found", output)
+            self.assertIn("Offline commands still work", output)
+            self.assertIn("Execution is disabled", output)
+            config = (fresh / "config.toml").read_text()
+            self.assertIn("execution_enabled = false", config)
+            self.assertIn('executable = "codex"', config)
+            self.assertIn("offline task", self.call_home(fresh, "preview", "offline task"))
+            key = self.call_home(fresh, "enqueue", "queued offline")
+            self.assertEqual(json.loads(self.call_home(fresh, "status", key))["status"], "queued")
+
+    def test_init_detects_and_pins_local_codex(self):
+        self.stub("pass")
+        fresh = self.home.parent / "detected"
+        output = self.call_home(fresh, "init")
+        self.assertIn(f"codex at {self.bin}", output)
+        self.assertIn(f'executable = "{self.bin}"', (fresh / "config.toml").read_text())
+        self.assertIn(str(self.bin), self.call_home(fresh, "check"))
+
+    def test_init_can_choose_another_executable_only_on_first_setup(self):
+        self.stub("pass")
+        chosen = self.bin.rename(self.bin.with_name("chosen codex"))
+        fresh = self.home.parent / "chosen"
+        output = self.call_home(fresh, "init", "--harness-executable", str(chosen))
+        self.assertIn(f"codex at {chosen}", output)
+        self.assertIn(f'executable = "{chosen}"', (fresh / "config.toml").read_text())
+        self.assertIn(str(chosen), self.call_home(fresh, "check"))
+
+        by_name = self.home.parent / "by-name"
+        self.call_home(by_name, "init", "--harness-executable", "chosen codex")
+        self.assertIn(f'executable = "{chosen}"', (by_name / "config.toml").read_text())
+
+        before = (fresh / "config.toml").read_bytes()
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.call_home(fresh, "init", "--harness-executable", str(chosen))
+        self.assertEqual((fresh / "config.toml").read_bytes(), before)
+
+        for value in ("./codex", str(self.bin), "missing-command"):
+            with self.subTest(value=value):
+                broken = self.home.parent / "broken"
+                with self.assertRaisesRegex(ValueError, "missing|absolute path"):
+                    self.call_home(broken, "init", "--harness-executable", value)
+                self.assertFalse(broken.exists())
+
+    def test_reinit_reports_existing_config_unchanged(self):
+        config = self.config.read_text()
+        output = self.call("init")
+        self.assertIn("Existing files preserved", output)
+        self.assertEqual(self.config.read_text(), config)
 
     def test_both_execution_switches_required(self):
         key = self.call("enqueue", "stay queued")
