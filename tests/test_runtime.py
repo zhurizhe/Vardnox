@@ -1,0 +1,230 @@
+import fcntl
+import io
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import closing, redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from vardnox.core.errors import TaskFailure
+from vardnox.core.gateway import cli
+from vardnox.core.state import State
+from vardnox.editions import load_harness
+
+
+class RuntimeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve() / "home"
+        self.bin = Path(tmp.name) / "codex"
+        self.capture = self.home / "workspaces/request.txt"
+        # Even a missing stub must never fall back to the operator's real CLI.
+        self.enterContext(patch.dict(os.environ, PATH=tmp.name))
+        self.call("init")
+        self.config = self.home / "config.toml"
+        self.stub("""
+import sys, pathlib
+args = sys.argv[1:]
+assert args[0] == "exec" and args[-1] == "-"
+assert "--ephemeral" in args and args[args.index("--sandbox")+1] == "read-only"
+pathlib.Path("request.txt").write_bytes(sys.stdin.buffer.read())
+pathlib.Path(args[args.index("--output-last-message")+1]).write_text("reply")
+""")
+
+    def call(self, *args):
+        with redirect_stdout(io.StringIO()) as out:
+            cli(load_harness, ["--home", str(self.home), *args])
+        return out.getvalue().strip()
+
+    def stub(self, code, help_text="--ephemeral --sandbox --skip-git-repo-check --output-last-message"):
+        self.bin.write_text(f"""#!{sys.executable}
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 1.0")
+    sys.exit()
+if sys.argv[1:] == ["exec", "--help"]:
+    print({help_text!r})
+    sys.exit()
+{code}
+""")
+        self.bin.chmod(0o700)
+
+    def enable(self):
+        self.config.write_text("execution_enabled = true\ntimeout_seconds = 1\n")
+
+    def tick(self):
+        self.call("work", "--execute", "--once")
+
+    def status(self, key):
+        return json.loads(self.call("status", key))
+
+    def test_explicit_path_for_check_and_execution(self):
+        self.assertIn('[harness]\nname = "codex"', self.config.read_text())
+        custom = self.bin.rename(self.bin.with_name("custom codex"))
+        self.config.write_text(self.config.read_text().replace(
+            'executable = "codex"', f'executable = "{custom}"'))
+        self.assertIn(str(custom), self.call("check"))
+        self.assertFalse(self.capture.exists())
+        self.config.write_text(self.config.read_text().replace("false", "true"))
+        key = self.call("enqueue", "run")
+        self.tick()
+        self.assertEqual(self.status(key)["result"], "reply")
+
+    def test_bad_binding_never_falls_back_or_claims(self):
+        key = self.call("enqueue", "pending")
+        for spec in ['name = "other"', 'name = "codex"\nexecutable = "missing"',
+                     'name = "codex"\nexecutable = "./codex"', 'name = 3',
+                     'name = "codex"\nexectuable = "typo"']:
+            with self.subTest(spec=spec):
+                self.enable()
+                self.config.write_text(self.config.read_text() + "[harness]\n" + spec)
+                with self.assertRaises(ValueError):
+                    self.tick()
+                self.assertEqual(self.status(key)["status"], "queued")
+        self.assertFalse(self.capture.exists())
+
+    def test_offline_commands_without_executable_and_incompatible_cli(self):
+        self.enable()  # Legacy config with no [harness].
+        self.bin.chmod(0o600)
+        key = self.call("enqueue", "pending")
+        self.assertIn("pending", self.call("preview", "pending"))
+        with self.assertRaisesRegex(ValueError, "not executable"):
+            self.tick()
+        self.stub("pass", help_text="--sandbox")
+        with self.assertRaisesRegex(RuntimeError, "missing --ephemeral"):
+            self.tick()
+        self.assertEqual(self.status(key)["status"], "queued")
+
+    def test_binding_change_stops_worker_before_next_claim(self):
+        self.enable()
+        def change_config(_):
+            self.config.write_text(self.config.read_text() + '[harness]\nname = "other"')
+            self.call("enqueue", "wait")
+        with patch("vardnox.core.scheduler.time.sleep", side_effect=change_config):
+            with self.assertRaisesRegex(RuntimeError, "configuration changed"):
+                self.call("work", "--execute")
+        self.assertEqual(self.status("1")["status"], "queued")
+
+    def test_init_preserves_assets_and_preview_matches_stdin(self):
+        memory = self.home / "memory/MEMORY.md"
+        memory.write_text("用户记忆")
+        self.enable()
+        self.call("init")
+        task = "summarize $(echo example)"
+        preview = self.call("preview", task)
+        self.assertIn("用户记忆", preview)
+        self.assertFalse(self.capture.exists())
+        key = self.call("enqueue", task)
+        self.tick()
+        self.assertEqual(self.capture.read_text(), preview)
+        self.assertEqual(self.status(key)["result"], "reply")
+        self.assertEqual(self.status(key)["status"], "succeeded")
+
+    def test_both_execution_switches_required(self):
+        key = self.call("enqueue", "stay queued")
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            self.tick()
+        self.enable()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.call("work", "--once")
+        self.assertEqual(self.status(key)["status"], "queued")
+        self.assertFalse(self.capture.exists())
+
+    def test_due_order_cancellation_and_idle(self):
+        self.enable()
+        later = self.call("enqueue", "later", "--delay", "600")
+        now = self.call("enqueue", "now")
+        self.tick()
+        self.assertEqual(self.status(now)["status"], "succeeded")
+        self.capture.unlink()
+        self.tick()
+        self.assertFalse(self.capture.exists())
+        self.assertEqual(self.status(later)["status"], "queued")
+        self.call("cancel", later)
+        self.assertEqual(self.status(later)["status"], "cancelled")
+        with self.assertRaises(ValueError):
+            self.call("cancel", now)
+
+    def test_worker_lock_and_recovery_never_replay(self):
+        self.enable()
+        key = self.call("enqueue", "interrupted")
+        state = State(self.home)
+        with closing(state.db):
+            state.claim(self.status(key)["due"])
+        with (self.home / "runtime/worker.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(RuntimeError, "already owns"):
+                self.tick()
+            self.assertEqual(self.status(key)["status"], "running")
+        self.tick()
+        self.assertEqual(self.status(key)["status"], "interrupted")
+        self.assertEqual(self.status(key)["error_code"], "interrupted")
+        self.assertFalse(self.capture.exists())
+
+    def test_fail_closed(self):
+        self.enable()
+        for code, reason, category in [
+            ("raise SystemExit(7)", "code 7", "process_exit"),
+            ("import os, signal; os.kill(os.getpid(), signal.SIGKILL)", "signal 9", "process_exit"),
+            ("pass", "no final", "no_reply"),
+            ("import time; time.sleep(10)", "timed out", "timeout"),
+            ("from pathlib import Path\nPath(sys.argv[-2]).write_bytes(b'\\xff')",
+             "Invalid Codex reply", "invalid_reply"),
+        ]:
+            with self.subTest(reason=reason):
+                self.stub(code)
+                key = self.call("enqueue", "fail")
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    self.tick()
+                task = self.status(key)
+                self.assertEqual(task["status"], "failed")
+                self.assertIn(reason, task["error"])
+                self.assertEqual(task["error_code"], category)
+                self.assertTrue(task["hint"])
+
+    def test_cli_failures_keep_only_safe_diagnostics(self):
+        self.enable()
+        for detail, category in [
+            ("ERROR: status 401 Unauthorized", "auth"),
+            ("ERROR: status 429 insufficient_quota", "quota"),
+            ("ERROR: rate limit exceeded", "rate_limit"),
+            ("ERROR: failed to connect", "network"),
+            ("prompt mentions unauthorized", "process_exit"),
+            ("ERROR: unauthorized\nERROR: unrelated", "process_exit"),
+        ]:
+            with self.subTest(category=category):
+                self.stub(f"print({detail!r}, 'PRIVATE_MARKER', file=sys.stderr); sys.exit(9)")
+                key = self.call("enqueue", "fail")
+                with self.assertRaises(TaskFailure) as caught:
+                    self.tick()
+                task = self.status(key)
+                self.assertEqual(task["error_code"], category)
+                self.assertIn("code 9", task["error"])
+                self.assertIn(task["hint"], str(caught.exception))
+                self.assertNotIn("PRIVATE_MARKER", str(caught.exception) + json.dumps(task))
+
+    def test_legacy_errors_survive_upgrade_without_guessed_category(self):
+        with closing(sqlite3.connect(self.home / "tasks/state.sqlite3")) as db:
+            db.execute("""CREATE TABLE tasks (id INTEGER PRIMARY KEY, task TEXT, due REAL,
+                       status TEXT, started REAL, finished REAL, result TEXT, error TEXT)""")
+            db.execute("INSERT INTO tasks(id, status, error) VALUES (1, 'failed', 'old error')")
+            db.commit()
+        old = self.status("1")
+        self.assertEqual(old["error"], "old error")
+        self.assertIsNone(old["error_code"])
+        self.assertIsNone(old["hint"])
+
+    def test_empty_constitution_blocks_execution(self):
+        self.enable()
+        (self.home / "constitution/CONSTITUTION.md").write_text(" ")
+        key = self.call("enqueue", "test")
+        with self.assertRaisesRegex(TaskFailure, "Constitution"):
+            self.tick()
+        self.assertFalse(self.capture.exists())
+        self.assertEqual(self.status(key)["status"], "failed")
+        self.assertEqual(self.status(key)["error_code"], "context")

@@ -1,0 +1,164 @@
+"""Offline checks across real worker processes and SQLite connections."""
+
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+STUB = """
+import fcntl, os, sys, time
+from pathlib import Path
+root = Path(os.environ["VARDNOX_HOME"])
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli offline")
+elif args == ["exec", "--help"]:
+    print("--ephemeral --sandbox --skip-git-repo-check --output-last-message")
+    (root / "ready").touch()
+else:
+    task = sys.stdin.read().splitlines()[-1]
+    if task == "hold":
+        lock = (root / "child.lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    with (root / "calls").open("a") as calls:
+        print(task, file=calls)
+    if task == "hold":
+        deadline = time.monotonic() + 15
+        while not (root / "release").exists() and time.monotonic() < deadline:
+            time.sleep(0.03)
+    if task == "fail":
+        sys.exit(7)
+    Path(args[args.index("--output-last-message") + 1]).write_text("done " + task)
+"""
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.home = root / "home"
+        stub = root / "codex"
+        stub.write_text(f"#!{sys.executable}\n" + STUB)
+        stub.chmod(0o700)
+        self.env = dict(os.environ, VARDNOX_HOME=str(self.home), PATH=str(root), TMPDIR=str(root))
+        self.cmd = [sys.executable, "-m", "vardnox", "--home", str(self.home)]
+        self.cli("init")
+        (self.home / "config.toml").write_text("execution_enabled = true\ntimeout_seconds = 20\n")
+        self.addCleanup(self.release_child)
+
+    def cli(self, *args):
+        return subprocess.check_output(self.cmd + list(args), env=self.env, text=True,
+                                       timeout=10).strip()
+
+    def start(self):
+        worker = subprocess.Popen(self.cmd + ["work", "--execute"], env=self.env,
+                                  stderr=subprocess.PIPE, text=True)
+        self.addCleanup(worker.stderr.close)
+        self.addCleanup(worker.wait, timeout=5)
+        self.addCleanup(worker.terminate)
+        return worker
+
+    def status(self, key):
+        return json.loads(self.cli("status", key))
+
+    def calls(self):
+        log = self.home / "calls"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 8
+        while not condition():
+            if time.monotonic() >= deadline:
+                self.fail(f"Timed out. Calls: {self.calls()}")
+            time.sleep(0.05)
+
+    def child_active(self):
+        with (self.home / "child.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
+
+    def release_child(self):
+        (self.home / "release").touch()
+        self.wait_for(lambda: not self.child_active())
+
+    def test_idle_worker_wakes_and_runs_due_tasks_once(self):
+        worker = self.start()
+        self.wait_for(lambda: (self.home / "ready").exists())
+        time.sleep(2.2)  # One real idle poll.
+        self.assertEqual(self.calls(), [])
+        other = subprocess.run(self.cmd + ["work", "--execute", "--once"], env=self.env,
+                               capture_output=True, text=True, timeout=5)
+        self.assertEqual(other.returncode, 1)
+        self.assertIn("already owns", other.stderr)
+        later = self.cli("enqueue", "later", "--delay", "3")
+        now = self.cli("enqueue", "now")
+        self.wait_for(lambda: self.status(later)["status"] == "succeeded")
+        self.assertEqual(self.calls(), ["now", "later"])
+        self.assertEqual(self.status(now)["result"], "done now")
+        delayed = self.status(later)
+        self.assertGreaterEqual(delayed["started"], delayed["due"])
+        self.assertIsNone(worker.poll())
+
+    def test_sigterm_stops_active_child(self):
+        key = self.cli("enqueue", "hold")
+        worker = self.start()
+        self.wait_for(lambda: self.calls() == ["hold"] and self.child_active())
+        worker.terminate()
+        self.assertEqual(worker.wait(timeout=5), 130)
+        self.assertFalse(self.child_active())
+        self.assertEqual(self.status(key)["status"], "interrupted")
+        self.cli("work", "--execute", "--once")
+        self.assertEqual(self.calls(), ["hold"])
+
+    def test_sigkill_blocks_restart_until_child_exits(self):
+        key = self.cli("enqueue", "hold")
+        next_key = self.cli("enqueue", "next")
+        worker = self.start()
+        self.wait_for(lambda: self.calls() == ["hold"] and self.child_active())
+        worker.kill()
+        self.assertEqual(worker.wait(timeout=5), -signal.SIGKILL)
+        self.assertEqual(self.status(key)["status"], "running")
+        blocked = subprocess.run(self.cmd + ["work", "--execute", "--once"], env=self.env,
+                                 capture_output=True, text=True, timeout=5)
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("already owns", blocked.stderr)
+        self.assertTrue(self.child_active())
+        self.assertEqual(self.status(key)["status"], "running")
+        self.assertEqual(self.status(next_key)["status"], "queued")
+        self.assertEqual(self.calls(), ["hold"])
+        self.release_child()  # SIGKILL cannot run the worker's cleanup handler.
+        # The lock holder can finish waiting just after the harness exits.
+        deadline = time.monotonic() + 5
+        while True:
+            restarted = subprocess.run(self.cmd + ["work", "--execute", "--once"], env=self.env,
+                                       capture_output=True, text=True, timeout=5)
+            if restarted.returncode == 0:
+                break
+            self.assertIn("already owns", restarted.stderr)
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        self.assertEqual(self.status(key)["status"], "interrupted")
+        self.assertEqual(self.status(next_key)["status"], "succeeded")
+        self.assertEqual(self.calls(), ["hold", "next"])
+
+    def test_failure_stops_queue_until_restart(self):
+        failed = self.cli("enqueue", "fail")
+        pending = self.cli("enqueue", "next")
+        worker = self.start()
+        self.assertEqual(worker.wait(timeout=5), 1)
+        self.assertEqual(self.status(failed)["error_code"], "process_exit")
+        self.assertEqual(self.status(pending)["status"], "queued")
+        self.cli("work", "--execute", "--once")
+        self.assertEqual(self.status(pending)["result"], "done next")
+        self.assertEqual(self.calls(), ["fail", "next"])

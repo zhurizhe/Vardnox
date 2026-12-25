@@ -1,0 +1,129 @@
+# Vardnox 架构与交接
+
+沿用仓库名称 Vardnox。原讨论中的 Dot 指一个用户自托管的个人 AI 实例。
+每个实例只运行一种 Harness。`editions.load_harness` 根据实例配置加载指定适配器，
+核心不枚举供应商，也不按任务切换模型。用户通过 Harness 原生配置选择模型、
+凭据、工具和 MCP。当前只支持 Codex CLI。明确排除 Claude Code。
+
+## 指定并检查 Harness
+
+新实例的 `config.toml` 默认如下。已有配置不会被 `init` 覆盖。旧配置没有
+`[harness]` 时沿用 PATH 上的 Codex。也可以把下面的表追加到旧配置末尾。
+
+```toml
+execution_enabled = false
+timeout_seconds = 120
+
+[harness]
+name = "codex"
+executable = "codex"
+```
+
+- `name` 指定适配器。`executable` 可省略，默认在 PATH 查找 codex。也可指定可信程序的绝对路径，例如 `"/opt/homebrew/bin/codex"`，不附加参数。
+- `python3 -m vardnox check` 执行指定程序的 `--version` 和 `exec --help`，每项最多 5 秒。只检查本机程序与必要选项，不提交任务，不验证登录、模型权限或额度。
+- 预检在独立进程组运行，超时或收到用户中断时终止该组并等待直接子进程退出。该清理覆盖同组派生进程，不覆盖主动脱离该组的后台进程或工作进程遭 SIGKILL 的情况。
+- 工作进程启动时执行同一检查，失败则退出，待执行任务保留在队列里。运行中固定使用已检查的绝对路径，每次领取前复核绑定和文件状态，空闲时不重复启动 CLI。修改绑定或更新程序需重启，不会自动切换。
+- 未安装 Harness 仍可初始化、预览、入队、查询和取消。执行真实任务仍须同时开启顶层 `execution_enabled` 并传入 `work --execute`。
+
+## 一次任务如何执行
+
+| 模块 | 已实现的边界 |
+| --- | --- |
+| Gateway | `core/gateway.py` 提供本地 CLI，支持初始化、预览、入队、查询、取消和启动工作进程 |
+| Scheduler | `core/scheduler.py` 以文件锁限制每个数据目录只有一个工作进程。按到期时间、ID 顺序串行领取，空闲时每两秒检查一次 |
+| Governance | `core/governance.py` 每次领取前检查执行开关及超时，执行前加载当前宪法、身份、用户资料和目标 |
+| Memory | `core/memory.py` 读取用户维护的 MEMORY.md。回复只进入任务记录，不自动写成长期记忆 |
+| Supervisor | `core/supervisor.py` 通过 `Harness.run(prompt, workspace, timeout, lock_fd=...)` 调用适配器，记录结果或中断 |
+| State | `core/state.py` 用 SQLite 持久化任务、到期时间、开始与结束时间、状态、回复和错误 |
+
+适配器 `editions/codex.py` 将提示词写入标准输入，使用临时会话和只读沙箱，
+从临时文件读取最终回复。超时或操作员中断时终止子进程组。没有自动重试。
+退出码非零、超时或空回复会让任务失败并停止工作进程，避免连续消耗额度。
+
+### 排查执行失败
+
+用 `python3 -m vardnox status ID` 查看单条任务的 `error`、`error_code` 和 `hint`。
+启动预检失败时直接查看终端错误，任务仍在队列中。旧数据库首次打开时自动补充
+`error_code` 列，保留旧错误文字，历史记录不推测类别。
+
+| error_code | 检查方向 |
+| --- | --- |
+| `context`、`local_io` | 宪法和上下文文件、工作目录、临时目录及权限 |
+| `auth`、`quota`、`rate_limit`、`network` | 登录凭据、账户用量、请求频率、网络连接 |
+| `timeout`、`interrupted` | 先检查任务是否已产生部分结果，再决定是否重新入队 |
+| `no_reply`、`invalid_reply` | 最终回复文件是否为空、编码是否为 UTF-8 |
+| `process_exit`、`unknown` | 查看退出码或信号，检查本机 CLI 和工作环境 |
+
+Codex 非零退出时，适配器只分析标准错误末尾最多 8 KiB 内的最后一行。
+认证、额度、限流和网络类别依赖明确的英文错误提示，仅供排查。未匹配则保留
+`process_exit`。原始标准错误只在临时文件中缓冲，不写入任务记录或回显。
+
+```text
+queued ──领取──> running ──> succeeded / failed / interrupted
+  └──取消──> cancelled
+```
+
+只有排队中的任务能用 `cancel ID` 取消。当前任务可用 Ctrl+C 停止。
+进程异常退出后，下次取得锁时把遗留的 running 标为 interrupted。
+适配器启动 `editions/_wait.py` 等待进程，继承工作进程的锁文件描述符，
+再启动前台 Harness。等待进程在 Harness 退出前保持该锁，即使工作进程遭到
+SIGKILL，新工作进程也会报锁占用并停止领取，原任务仍显示 running。
+旧调用退出后，重新启动工作进程会将原任务标为 interrupted，继续处理队列，
+不会自动重放原任务。请核对旧调用可能已经产生的结果。
+
+### 常驻进程与恢复验证
+
+运行 `python3 -m unittest discover -s tests -p test_worker.py -v`。
+测试在临时目录中启动真实工作进程，用本地程序模拟 Harness，不调用模型。
+覆盖空闲后接收任务、到期顺序、单实例锁、执行失败后停队、SIGTERM 清理及
+SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时运行，未做长时间稳定性测试。
+
+回归测试 `test_sigkill_blocks_restart_until_child_exits` 已在修复前失败，
+修复后通过。测试确认旧子进程存活时重启失败，下一条任务保持 queued，
+旧调用退出后才执行下一条，原任务只执行一次。
+
+该机制保护前台 Harness 调用的生命周期。独立脱离的后台工具进程不在当前验证范围。
+不要单独强制杀死等待进程或删除锁文件。若工作进程已被 SIGKILL，
+由工作进程管理的超时也已停止，旧调用可能需要人工终止。
+
+## 用户数据与迁移
+
+```text
+~/.vardnox/                  # 可由 VARDNOX_HOME 或 --home 指定
+├── config.toml              # 默认禁用执行，单次超时 120 秒
+├── constitution/
+│   ├── CONSTITUTION.md
+│   └── domains/              # 预留，尚未自动加载
+├── identity/{IDENTITY,USER}.md
+├── goals/GOALS.md
+├── memory/MEMORY.md
+├── tasks/state.sqlite3      # 任务首次入队或查询时创建
+├── workspaces/              # Harness 工作目录
+├── skills/                  # 预留，尚未自动安装
+└── runtime/                 # 本机工作锁，可重建
+```
+
+迁移时停止工作进程和其他写入，确认旧 Harness 也已退出，复制除 runtime 外的整个
+用户目录，保留私有权限。SQLite 的关联文件如 `-wal`、`-shm` 存在也应一并复制。
+目标机在启动工作进程前将复制后的 `config.toml` 中顶层
+`execution_enabled` 改为 `false`。运行 `init` 补齐目录，再用 `status`
+和 `preview` 核对队列与上下文。确认后再按需启用执行。
+另行配置 Harness 的凭据、模型和原生工具。原生会话与缓存不在迁移范围内。
+
+离线迁移测试 `python3 -m unittest discover -s tests -p test_migration.py`
+使用临时目录验证停止写入后的复制、任务记录、SQLite 完整性及源和副本的独立性。
+尚未验证跨机器迁移、系统服务或运行中备份。含绝对路径的 Harness 配置可能需要
+在目标机修改。备份包含明文任务和个人资料，应限制访问。
+
+## 当前限制与下一步
+
+- 本地单用户、可信目录。任务、回复和记忆明文存储。宪法作为提示词传入，硬限制只有程序实际检查和 Harness 实际执行的部分。只读参数无法替代对原生工具、钩子及数据外发的审查。
+- 预览展示 Vardnox 拼接的文本。入队后若资料发生变化，执行时使用新内容。Harness 还可能添加自身上下文。
+- 只支持立即与延迟一次性任务。前台常驻需要保持进程运行。未安装系统服务，未接入 Web、消息渠道、浏览器、周期任务或跨会话恢复。实际费用和剩余额度未知。
+- 本会话任务 2 已在当时版本完成一次 GPT-6 Luna / low 真实调用，回复 VARDNOX_OK 并落库，worker 耗时 15.25 秒。其后的错误分类、等待进程和预检清理改动已离线验证，当前版本尚未再次执行真实调用。实际额度消耗未知。
+
+## 后续设计（尚未实现）
+
+1. 统一安装入口。首次设置时才检测受支持的本机程序，允许复用、另选或稍后配置。未安装时提供指引，获得明确授权后才代为安装或升级。保留用户原有环境。
+2. 增加第二个适配器时复用相同的检查、执行接口及个人数据。候选包括 DeepSeek、Gemini 和 WorkBuddy，逐个验证非交互能力、模型配置和分发条件。每个实例只加载所选适配器。
+3. 拟提供 `harness list`、`harness status` 和 `harness switch`。切换前暂停领取，等当前任务完成或由用户中止。先验证新环境再保存绑定，失败时保留原配置。切换后由用户复核待执行任务再恢复，原生会话不承诺迁移。
