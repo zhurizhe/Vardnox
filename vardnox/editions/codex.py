@@ -6,11 +6,23 @@ import signal
 import subprocess
 import sys
 import tempfile
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
+from ..core._task_files import task_directory
 from ..core.browser import Browser, session_slot
 from ..core.errors import TaskFailure
+
+
+@contextmanager
+def _parent_watch():
+    # EOF survives abrupt worker death, without PID reuse or polling races.
+    read_fd, write_fd = os.pipe()
+    try:
+        yield read_fd
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 def _exit_failure(returncode: int, stderr) -> TaskFailure:
@@ -87,23 +99,25 @@ class Codex:
             lock_fd: int, home: Path) -> str:
         if self.browser.enabled:
             with session_slot(home, self.browser.config.max_concurrent_sessions):
-                return self._run(prompt, workspace, timeout, lock_fd=lock_fd)
-        return self._run(prompt, workspace, timeout, lock_fd=lock_fd)
+                return self._run(prompt, workspace, timeout, lock_fd=lock_fd, home=home)
+        return self._run(prompt, workspace, timeout, lock_fd=lock_fd, home=home)
 
-    def _run(self, prompt: str, workspace: Path, timeout: int, *, lock_fd: int) -> str:
-        with tempfile.TemporaryDirectory(prefix="vardnox-") as tmp:
-            output = Path(tmp) / "reply.txt"
+    def _run(self, prompt: str, workspace: Path, timeout: int, *,
+             lock_fd: int, home: Path) -> str:
+        with task_directory(home, lock_fd) as tmp:
+            output = tmp / "reply.txt"
+            output.touch(mode=0o600)
             command = [
                 self.executable, "exec", "--ephemeral", "--sandbox", "read-only",
                 "--skip-git-repo-check",
             ]
-            for key, value in self.browser.codex_overrides():
+            for key, value in self.browser.codex_overrides(tmp):
                 command.extend(["-c", f"{key}={value}"])
             command.extend(["--output-last-message", str(output), "-"])
-            with tempfile.TemporaryFile() as stderr, subprocess.Popen(
+            with tempfile.TemporaryFile() as stderr, _parent_watch() as watch, subprocess.Popen(
                 [sys.executable, str(Path(__file__).with_name("_wait.py")),
-                 str(lock_fd), *command],
-                cwd=workspace, start_new_session=True, pass_fds=(lock_fd,),
+                 str(lock_fd), str(watch), str(home), tmp.name, *command],
+                cwd=workspace, start_new_session=True, pass_fds=(lock_fd, watch),
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
             ) as process:
                 try:

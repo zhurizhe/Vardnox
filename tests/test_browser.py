@@ -4,6 +4,7 @@ import fcntl
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -30,16 +31,24 @@ class BrowserTests(unittest.TestCase):
         self.bin_dir = root / "bin"
         self.bin_dir.mkdir()
         self.capture = root / "codex-args.json"
+        self.browser_capture = root / "browser.json"
         self.codex = self.bin_dir / "codex"
         self.codex.write_text(f"""#!{sys.executable}
-import json, pathlib, sys
+import json, os, pathlib, subprocess, sys, tomllib
 args = sys.argv[1:]
 if args == ["--version"]:
     print("codex-cli 1.0")
 elif args == ["exec", "--help"]:
     print("--ephemeral --sandbox --skip-git-repo-check --output-last-message --config")
 else:
-    pathlib.Path({str(self.capture)!r}).write_text(json.dumps(args))
+    observation = dict(argv=args, token=os.getenv("VARDNOX_TEST_TOKEN"))
+    pathlib.Path({str(self.capture)!r}).write_text(json.dumps(observation))
+    overrides = [args[i + 1] for i, arg in enumerate(args) if arg == "-c"]
+    if overrides:
+        server = tomllib.loads("\\n".join(overrides))["mcp_servers"]["vardnox_browser"]
+        env = os.environ.copy()
+        env.update(server.get("env", {{}}))
+        subprocess.run([server["command"], *server["args"]], env=env, check=True)
     pathlib.Path(args[args.index("--output-last-message") + 1]).write_text("reply")
 """)
         self.codex.chmod(0o700)
@@ -54,7 +63,7 @@ else:
         if not help_flags:
             help_text = "--headless --isolated --timeout-navigation"
         self.browser.write_text(f"""#!{sys.executable}
-import sys
+import json, os, pathlib, sys
 args = sys.argv[1:]
 if "--version" in args:
     {body}
@@ -66,7 +75,9 @@ if "--version" in args:
 if "--help" in args:
     print({help_text!r})
     sys.exit(0)
-sys.exit(2)
+observation = dict(argv=args, token=os.getenv("VARDNOX_TEST_TOKEN"),
+                   library_path=os.getenv("LD_LIBRARY_PATH"))
+pathlib.Path({str(self.browser_capture)!r}).write_text(json.dumps(observation))
 """)
         self.browser.chmod(0o700)
 
@@ -106,7 +117,7 @@ sys.exit(2)
         return json.loads(self.call("status", key))
 
     def codex_overrides(self):
-        argv = json.loads(self.capture.read_text(encoding="utf-8"))
+        argv = json.loads(self.capture.read_text(encoding="utf-8"))["argv"]
         overrides = {}
         for index, item in enumerate(argv):
             if item == "-c":
@@ -222,8 +233,7 @@ else:
         self.write_config(
             self.browser_body(headless="true", navigation_timeout_seconds=45,
                               idle_timeout_seconds=120)
-            + '\nargs = ["--executable-path", "/opt/chrome"]\n'
-            + '\n[browser.env]\nLD_LIBRARY_PATH = "/opt/sysroot/lib"\n')
+            + '\nargs = ["--executable-path", "/opt/chrome"]\n')
         key = self.call("enqueue", "browse")
         self.tick()
         argv, overrides = self.codex_overrides()
@@ -240,11 +250,38 @@ else:
         self.assertEqual(overrides[f"{prefix}.tool_timeout_sec"], "120")
         self.assertEqual(tomllib.loads(
             "v = " + overrides[f"{prefix}.default_tools_approval_mode"])["v"], "approve")
-        self.assertEqual(tomllib.loads(
-            "v = " + overrides[f"{prefix}.env.LD_LIBRARY_PATH"])["v"], "/opt/sysroot/lib")
         self.assertEqual(argv[-1], "-")
         self.assertEqual(self.status(key)["status"], "succeeded")
         self.assertEqual(self.status(key)["result"], "reply")
+
+    def test_browser_env_reaches_only_browser_and_stays_out_of_argv(self):
+        marker = "private-browser-sentinel"
+        token = marker + '="测试"\\path\nline two'
+        self.write_config(
+            self.browser_body() + '\nargs = ["--executable-path", "/opt/chrome"]\n'
+            + '\n[browser.env]\nLD_LIBRARY_PATH = "/opt/sysroot/lib"\n'
+            + f"VARDNOX_TEST_TOKEN = {toml_string(token)}\n")
+        key = self.call("enqueue", "browse")
+        with patch.dict(os.environ, VARDNOX_TEST_TOKEN="parent"), \
+                patch("subprocess.Popen", wraps=subprocess.Popen) as launches:
+            self.tick()
+            self.assertEqual(os.environ["VARDNOX_TEST_TOKEN"], "parent")
+
+        self.assertEqual(self.status(key)["status"], "succeeded")
+        browser = json.loads(self.browser_capture.read_text(encoding="utf-8"))
+        self.assertEqual(browser["token"], token)
+        self.assertEqual(browser["library_path"], "/opt/sysroot/lib")
+        self.assertEqual(browser["argv"], [
+            "--executable-path", "/opt/chrome", "--headless", "--isolated",
+            "--timeout-navigation", "30000", "--idle-timeout", "300000",
+        ])
+        codex = json.loads(self.capture.read_text(encoding="utf-8"))
+        self.assertEqual(codex["token"], "parent")
+        # Include the preflight commands and the wait helper that launches Codex.
+        commands = [call.args[0] for call in launches.call_args_list]
+        for argv in [*commands, codex["argv"], browser["argv"]]:
+            self.assertNotIn(marker, "\n".join(argv))
+            self.assertNotIn("/opt/sysroot/lib", "\n".join(argv))
 
     def test_headed_mode_omits_headless_flag(self):
         self.write_config(self.browser_body(headless="false"))

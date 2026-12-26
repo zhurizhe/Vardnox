@@ -171,8 +171,16 @@ LD_LIBRARY_PATH = "/path/to/sysroot/lib"
 `command` is required when enabled and accepts a command on PATH or an
 absolute path. `args` is the launcher prefix for the Playwright MCP CLI; do not
 put `--headless`, `--isolated`, `--timeout-navigation` or `--idle-timeout`
-there. `[browser.env]` is optional and applies only to the browser server
-process. Vardnox maps `headless` to `--headless` (omitted when false),
+there. Optional `[browser.env]` values stay out of command-line arguments and
+apply only to the browser server. Its launcher reads a private file (mode
+`0600`) alongside `reply.txt` in a private `0700` directory under
+`<home>/runtime/codex-runs/`. The worker removes these files when the task
+ends. If the worker is killed, its lock-holding wait process keeps the files
+available for MCP lazy starts/reconnects, then removes them after the foreground
+Harness exits. If that whole process group is killed, the next worker reclaims
+marked files after acquiring the instance lock. Recovery only touches managed
+files belonging to that instance; it does not scan system temporary directories
+or follow symlinks. Vardnox maps `headless` to `--headless` (omitted when false),
 always adds `--isolated`, and converts `navigation_timeout_seconds` and
 `idle_timeout_seconds` to milliseconds for `--timeout-navigation` and
 `--idle-timeout` (`0` disables idle closing). It injects the server as

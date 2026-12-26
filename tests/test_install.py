@@ -28,6 +28,8 @@ class InstallTests(unittest.TestCase):
                 dist_info = "vardnox-0.1.0.dev0.dist-info"
                 self.assertIn("vardnox/__main__.py", names)
                 self.assertIn("vardnox/editions/_wait.py", names)
+                self.assertIn("vardnox/core/_browser_exec.py", names)
+                self.assertIn("vardnox/core/_task_files.py", names)
                 self.assertIn(f"{dist_info}/entry_points.txt", names)
                 self.assertFalse(any("__pycache__" in n or n.endswith(".pyc") for n in names))
                 record = wheel.read(f"{dist_info}/RECORD").decode("utf-8").splitlines()

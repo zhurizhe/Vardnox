@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -181,11 +182,12 @@ class Browser:
             raise RuntimeError("Browser runtime changed. Restart the worker.")
         return f"browser: {self._checked[1]} at {self.config.command} (local check only)"
 
-    def codex_overrides(self) -> list[tuple[str, str]]:
-        """Return Codex `-c key=value` overrides for the managed MCP server."""
+    def codex_overrides(self, task_dir: Path) -> list[tuple[str, str]]:
+        """Build MCP overrides using the private directory owned by this run."""
         cfg = self.config
         if not cfg.enabled:
             return []
+        command = cfg.command
         args = list(cfg.args)
         if cfg.headless:
             args.append("--headless")
@@ -194,18 +196,25 @@ class Browser:
             "--timeout-navigation", str(cfg.navigation_timeout_seconds * 1000),
             "--idle-timeout", str(cfg.idle_timeout_seconds * 1000),
         ])
+        if cfg.env:
+            # Only the MCP launcher applies these values. Keep the snapshot
+            # available for lazy starts and reconnects until the task ends.
+            snapshot_path = task_dir / "browser-env.json"
+            fd = os.open(snapshot_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as snapshot:
+                json.dump(dict(cfg.env), snapshot)
+            launcher = Path(__file__).with_name("_browser_exec.py")
+            args = ["-I", "-S", str(launcher), str(snapshot_path), command, *args]
+            command = sys.executable
         prefix = f"mcp_servers.{MCP_SERVER_NAME}"
-        overrides = [
+        return [
             (f"{prefix}.enabled", "true"),
-            (f"{prefix}.command", _toml_string(cfg.command)),
+            (f"{prefix}.command", _toml_string(command)),
             (f"{prefix}.args", "[" + ", ".join(_toml_string(item) for item in args) + "]"),
             (f"{prefix}.startup_timeout_sec", "30"),
             (f"{prefix}.tool_timeout_sec", str(max(120, cfg.navigation_timeout_seconds * 2))),
             (f"{prefix}.default_tools_approval_mode", _toml_string("approve")),
         ]
-        for key, value in cfg.env:
-            overrides.append((f"{prefix}.env.{key}", _toml_string(value)))
-        return overrides
 
 
 @contextmanager

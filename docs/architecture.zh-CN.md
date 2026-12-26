@@ -92,7 +92,14 @@ LD_LIBRARY_PATH = "/path/to/sysroot/lib"
   分别映射到 `--headless`（`false` 时省略）、`--timeout-navigation` 与 `--idle-timeout`（毫秒）。
   始终追加 `--isolated`，浏览器配置仅保存在内存，不跨任务保留登录态。
 - `command` 在启用时必填，接受 PATH 上的命令或绝对路径；`args` 是 Playwright MCP 启动参数前缀，
-  不得包含上述受管参数；`[browser.env]` 只传给浏览器 MCP 进程。`args` 中已有的绝对路径文件会纳入运行时变更检查。
+  不得包含上述受管参数。`args` 中已有的绝对路径文件会纳入运行时变更检查。
+- `[browser.env]` 只传给浏览器 MCP 进程。预检直接设置子进程环境。执行时，worker 将已验证的值写入任务私有临时目录下的
+  权限为 `0600` 的 `browser-env.json`，启动器读取后用 `execve` 启动 MCP。命令行只传文件路径和启动参数。
+  目录位于 `<home>/runtime/codex-runs/`，权限 `0700`；`reply.txt` 也预建为 `0600`。任务正常结束、失败、
+  超时或可处理的中断会删除这两个受管文件。worker 遭 `SIGKILL` 后，持锁等待进程保留文件直到旧前台 Harness
+  结束，供 MCP 延迟启动和重连使用，再回收文件；若整个调用进程组被终止，则由下次取得实例锁的 worker 回收。
+  回收核对目录和锁文件的归属标记，只删除固定受管文件，最后删除标记；不跟随符号链接，不扫描全局临时目录，
+  不删除未知文件。旧版本遗留的全局临时目录无法可靠归属，不在自动回收范围内。
 - `max_concurrent_sessions`（1–16）通过 `<home>/runtime/browser/sessions/slot-N.lock` 的 `flock`
   非阻塞槽位限制同时运行的浏览器会话；槽位已满时任务以 `browser_busy` 失败。当前 worker 串行执行，
   实际并发不超过 1。
