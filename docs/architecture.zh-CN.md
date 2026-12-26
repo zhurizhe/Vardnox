@@ -46,7 +46,7 @@ executable = "codex"
 - `name` 指定适配器。`executable` 可省略，默认在 PATH 查找 codex。也可指定可信程序的绝对路径，例如 `"/opt/homebrew/bin/codex"`，不附加参数。
 - `python3 -m vardnox check` 执行指定程序的 `--version` 和 `exec --help`，每项最多 5 秒。只检查本机程序与必要选项，不提交任务，不验证登录、模型权限或额度。
 - 预检在独立进程组运行，超时或收到用户中断时终止该组并等待直接子进程退出。该清理覆盖同组派生进程，不覆盖主动脱离该组的后台进程或工作进程遭 SIGKILL 的情况。
-- 工作进程启动时执行同一检查，失败则退出，待执行任务保留在队列里。运行中固定使用已检查的绝对路径，每次领取前复核绑定和文件状态，空闲时不重复启动 CLI。修改绑定或更新程序需重启，不会自动切换。
+- 工作进程启动时执行同一检查，失败则退出，待执行任务保留在队列里。运行中固定使用已检查的绝对路径，空闲时不重复启动 CLI。每轮预检、取得数据库写锁和计算到期任务后，在领取前重新读取执行开关、超时和绑定。关闭执行、配置无效或绑定变化时回滚本轮入队和规则推进并退出。已领取的任务如需中断，应停止 worker。
 - 未安装 Harness 仍可初始化、预览、入队、查询和取消。执行真实任务仍须同时开启顶层 `execution_enabled` 并传入 `work --execute`。
 
 ## 一次任务如何执行
@@ -121,9 +121,14 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
   日期与星期同时受限时按标准 cron 的 OR 规则匹配；不支持名称和秒字段。
 - `vardnox schedule list` 输出 JSON；`schedule pause/resume/remove ID` 管理规则。
   `resume` 从当前时间重新计算下一次触发，暂停期间不补跑。
-- worker 每轮调用 `State.materialize(now)`：到期且启用的规则各生成一条 `queued` 任务
-  （`due = now`），记录 `last_enqueued`，并把 `next_due` 推进到未来。
-  停止或忙碌期间错过的多次触发最多合并为一次立即执行，不会补跑多次。
+- 每条规则最多保留一条 `queued` 任务，按 `tasks.schedule_id` 的 SQLite 条件唯一索引约束。
+  已有排队任务时只推进 `next_due`，保留原任务及 `last_enqueued`。实际入队时才更新
+  `last_enqueued`。运行中和已结束的任务不占用待执行名额，同名规则与手工任务互不影响。
+- 暂停或删除规则不会取消已有任务。恢复规则时在同一写事务内读取和更新，删除后不复用规则 ID。
+  升级前先停止旧 worker。新版首次访问数据库时在事务中升级表结构，旧任务缺少来源信息，
+  保留为 `schedule_id = NULL`，不猜测来源、不删除、不计入新规则上限。
+- cron 最多搜索一个完整的 400 年公历周期。规则推进失败时只暂停该规则，
+  `schedule list` 的 `last_error` 保留原因，成功恢复后清空。
 - 夏令时切换时段按本地墙上时间计算，可能出现一次跳过或重复，不做额外补偿。
 - 周期任务失败后遵循与手工任务相同的失败路径；规则保持启用，下一次到期仍会入队。
   完整策略见[失败策略（草稿）](failure-policy.zh-CN.md)。
@@ -135,7 +140,8 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 
 - `install` 要求 `config.toml` 中 `execution_enabled = true`、`timeout_seconds` 合法且 Harness 预检通过，
   否则拒绝且不写文件。生成单元后依次执行 `systemctl --user daemon-reload` 和
-  `systemctl --user enable --now vardnox.service`；任一步失败会恢复原单元并重新 `daemon-reload`。
+  `systemctl --user enable --now vardnox.service`。若启用或启动失败，按安装前状态撤销新增的启动和启用，
+  恢复原单元并重新 `daemon-reload`。回滚失败会明确报告。无需数据目录即可查询或卸载单元。
 - 单元使用 `Restart=on-failure`、`RestartSec=30`、`StartLimitIntervalSec=600`、
   `StartLimitBurst=5`，`WantedBy=default.target`，`WorkingDirectory` 为 `<home>/workspaces`，
   并记录安装时的 `PATH`。通过安装后的 `vardnox` 命令调用时 `ExecStart` 指向该命令；

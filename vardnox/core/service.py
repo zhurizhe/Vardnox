@@ -4,7 +4,6 @@ import os
 import shutil
 import subprocess
 import sys
-from contextlib import suppress
 from pathlib import Path
 
 from .governance import execution_timeout
@@ -46,6 +45,8 @@ def _run(*args: str) -> None:
 
 
 def _escape(value: str, *, dollars: bool) -> str:
+    if "\n" in value or "\r" in value:
+        raise ValueError("Service paths and environment must be single-line values")
     value = value.replace("%", "%%")
     if dollars:
         value = value.replace("$", "$$")
@@ -67,7 +68,11 @@ def _exec_start(home: Path) -> tuple[str, list[str]]:
 
 
 def render_unit(home: Path) -> str:
+    if not home.is_absolute():
+        raise ValueError("Service home must be an absolute path")
     exec_start, extra_env = _exec_start(home)
+    # WorkingDirectory takes a literal path, not a quoted ExecStart argument.
+    directory = str(home / "workspaces").replace("%", "%%")
     path_value = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     environment = [f"Environment={_quote(f'PATH={path_value}')}"]
     environment.extend(f"Environment={_quote(item)}" for item in extra_env)
@@ -82,7 +87,7 @@ def render_unit(home: Path) -> str:
         "",
         "[Service]",
         "Type=simple",
-        f"WorkingDirectory={_quote(str(home / 'workspaces'))}",
+        f"WorkingDirectory={directory}",
         f"ExecStart={exec_start}",
         *environment,
         "Restart=on-failure",
@@ -95,6 +100,17 @@ def render_unit(home: Path) -> str:
     return "\n".join(lines)
 
 
+def _previous_state(verb: str, on: str, off: tuple[str, ...]) -> bool:
+    result = _call(verb, SERVICE_NAME)
+    state = result.stdout.strip()
+    if state == on:
+        return True
+    if state in off:
+        return False
+    detail = result.stderr.strip() or state or f"exit {result.returncode}"
+    raise RuntimeError(f"Cannot determine previous service state ({verb}): {detail}")
+
+
 def install(home: Path, config: dict) -> str:
     execution_timeout(config)  # Requires explicit execution opt-in and a valid timeout.
     _systemctl_binary()  # Fail before writing anything when systemd is unavailable.
@@ -102,20 +118,42 @@ def install(home: Path, config: dict) -> str:
     previous = path.read_bytes() if path.exists() else None
     if previous is not None and MARKER.encode("utf-8") not in previous:
         raise ValueError(f"{path} exists and is not managed by vardnox")
+    enabled = previous is not None and _previous_state("is-enabled", "enabled", ("disabled",))
+    active = previous is not None and _previous_state("is-active", "active", ("inactive", "failed"))
+    unit = render_unit(home)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_unit(home), encoding="utf-8")
-    path.chmod(0o644)
+    enabling = False
     try:
+        path.write_text(unit, encoding="utf-8")
+        path.chmod(0o644)
         _run("daemon-reload")
+        enabling = True
         _run("enable", "--now", SERVICE_NAME)
-    except BaseException:
-        if previous is None:
-            with suppress(OSError):
-                path.unlink()
-        else:
-            path.write_bytes(previous)
-        with suppress(Exception):
-            _run("daemon-reload")
+    except BaseException as failure:
+        # enable --now may have already created links when start fails.
+        errors = []
+
+        def undo(*args: str) -> None:
+            try:
+                _run(*args)
+            except RuntimeError as exc:
+                errors.append(str(exc))
+
+        if enabling:
+            if not active:
+                undo("stop", SERVICE_NAME)
+            if not enabled:
+                undo("disable", SERVICE_NAME)
+        try:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(previous)
+        except OSError as exc:
+            errors.append(str(exc))
+        undo("daemon-reload")
+        if errors:
+            raise RuntimeError(f"{failure}. Rollback incomplete: {'; '.join(errors)}") from failure
         raise
     return str(path)
 

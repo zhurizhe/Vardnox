@@ -27,12 +27,14 @@ def resolve_harness_executable(command: str) -> str:
 
 
 def _default_config(executable: str) -> str:
+    # TOML accepts Unicode scalars, but not JSON's UTF-16 surrogate pairs or raw DEL.
+    quoted = json.dumps(executable, ensure_ascii=False).replace("\x7f", "\\u007f")
     return (
         "execution_enabled = false\n"
         "timeout_seconds = 120\n\n"
         "[harness]\n"
         'name = "codex"\n'
-        f"executable = {json.dumps(executable)}\n"
+        f"executable = {quoted}\n"
     )
 
 

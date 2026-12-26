@@ -5,6 +5,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import tomllib
 import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -44,13 +45,15 @@ pathlib.Path(args[args.index("--output-last-message")+1]).write_text("reply")
             cli(load_harness, ["--home", str(home), *args])
         return out.getvalue().strip()
 
-    def stub(self, code, help_text="--ephemeral --sandbox --skip-git-repo-check --output-last-message"):
+    def stub(self, code, help_text="--ephemeral --sandbox --skip-git-repo-check --output-last-message",
+             *, on_help="pass"):
         self.bin.write_text(f"""#!{sys.executable}
 import sys
 if sys.argv[1:] == ["--version"]:
     print("codex-cli 1.0")
     sys.exit()
 if sys.argv[1:] == ["exec", "--help"]:
+    {on_help}
     print({help_text!r})
     sys.exit()
 {code}
@@ -113,6 +116,48 @@ if sys.argv[1:] == ["exec", "--help"]:
                 self.call("work", "--execute")
         self.assertEqual(self.status("1")["status"], "queued")
 
+    def test_preflight_cannot_bypass_policy_changes(self):
+        key = self.call("enqueue", "pending")
+        rule = self.call("schedule", "add", "tick", "--every", "60")
+        with closing(State(self.home).db) as db:
+            db.execute("UPDATE schedules SET next_due=0 WHERE id=?", (rule,))
+        for config, error, message in [
+            ("execution_enabled = false\n", ValueError, "disabled"),
+            ('execution_enabled = true\ntimeout_seconds = 1\n[harness]\nname = "other"',
+             RuntimeError, "configuration changed"),
+        ]:
+            with self.subTest(config=config):
+                self.enable()
+                # Change the config in the actual --help subprocess, before it returns.
+                self.stub(f"import pathlib; pathlib.Path({str(self.capture)!r}).touch()",
+                          on_help=f"import pathlib; pathlib.Path({str(self.config)!r}).write_text({config!r})")
+                with self.assertRaisesRegex(error, message):
+                    self.tick()
+                self.assertEqual(self.status(key)["status"], "queued")
+                self.assertEqual(len(json.loads(self.call("status"))), 1)
+                self.assertFalse(self.capture.exists())
+
+    def test_disabling_during_scheduling_rolls_back_tick_before_claim(self):
+        self.enable()
+        manual = self.call("enqueue", "manual")
+        with closing(State(self.home).db) as db:
+            db.execute("INSERT INTO schedules(task,kind,spec,next_due,created) "
+                       "VALUES ('tick','every','60',0,0)")
+        materialize = State.materialize
+
+        def disable_during_tick(state, now):
+            created = materialize(state, now)
+            self.config.write_text("execution_enabled = false\n")
+            return created
+
+        with patch.object(State, "materialize", disable_during_tick):
+            with self.assertRaisesRegex(ValueError, "disabled"):
+                self.tick()
+        self.assertFalse(self.capture.exists())
+        self.assertEqual(self.status(manual)["status"], "queued")
+        self.assertEqual(len(json.loads(self.call("status"))), 1)
+        self.assertEqual(json.loads(self.call("schedule", "list"))[0]["next_due"], 0)
+
     def test_init_preserves_assets_and_preview_matches_stdin(self):
         memory = self.home / "memory/MEMORY.md"
         memory.write_text("用户记忆")
@@ -151,6 +196,14 @@ if sys.argv[1:] == ["exec", "--help"]:
         self.assertIn(f"codex at {self.bin}", output)
         self.assertIn(f'executable = "{self.bin}"', (fresh / "config.toml").read_text())
         self.assertIn(str(self.bin), self.call_home(fresh, "check"))
+
+    def test_init_round_trips_unicode_executable_in_toml(self):
+        chosen = self.bin.rename(self.bin.with_name('模型🚀 "local" \\codex'))
+        fresh = self.home.parent / "unicode"
+        self.call_home(fresh, "init", "--harness-executable", str(chosen))
+        config = tomllib.loads((fresh / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(config["harness"]["executable"], str(chosen))
+        self.assertIn(str(chosen), self.call_home(fresh, "check"))
 
     def test_init_can_choose_another_executable_only_on_first_setup(self):
         self.stub("pass")

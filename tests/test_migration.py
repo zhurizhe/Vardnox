@@ -10,8 +10,39 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+from vardnox.core.state import State
+from vardnox.home import initialize
+
 
 class MigrationTest(unittest.TestCase):
+    def test_upgrade_preserves_old_schedules_and_unattributed_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            initialize(home)
+            with closing(sqlite3.connect(home / "tasks/state.sqlite3")) as db:
+                db.executescript("""
+                    CREATE TABLE tasks (id INTEGER PRIMARY KEY, task TEXT NOT NULL, due REAL NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'queued', started REAL, finished REAL,
+                        result TEXT, error TEXT, error_code TEXT);
+                    CREATE TABLE schedules (id INTEGER PRIMARY KEY, task TEXT NOT NULL,
+                        kind TEXT NOT NULL, spec TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                        next_due REAL NOT NULL, last_enqueued REAL, created REAL NOT NULL);
+                    INSERT INTO schedules VALUES (42,'same','every','60',1,1000,940,880);
+                    INSERT INTO tasks(task,due) VALUES ('same',940),('same',940);
+                """)
+            state = State(home)
+            with closing(state.db):
+                self.assertEqual(state.list_schedules()[0]["last_enqueued"], 940)
+                self.assertEqual(state.materialize(1000), [3])
+                self.assertEqual(state.materialize(1060), [])
+                self.assertEqual([state.status(i)["schedule_id"] for i in (1, 2, 3)],
+                                 [None, None, 42])
+                state.remove_schedule(42)
+            again = State(home)
+            with closing(again.db):
+                self.assertGreater(again.add_schedule("same", "every", "60", 1120), 42)
+                self.assertEqual(again.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
     def test_stopped_copy_preserves_assets_and_tasks(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source"

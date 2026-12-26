@@ -2,6 +2,7 @@
 
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .errors import HINTS
@@ -12,29 +13,59 @@ class State:
     def __init__(self, home: Path):
         self.db = sqlite3.connect(home / "tasks/state.sqlite3", isolation_level=None)
         self.db.row_factory = sqlite3.Row
+        if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            # Two CLI processes may open an old home at the same time.
+            with self.write_transaction():
+                if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                    self._initialize_schema()
+
+    @contextmanager
+    def write_transaction(self):
+        """Nested operations join the caller's transaction without committing it."""
+        if self.db.in_transaction:
+            yield
+            return
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield
+
+    def _initialize_schema(self) -> None:
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS tasks (
                 id INTEGER PRIMARY KEY, task TEXT NOT NULL, due REAL NOT NULL,
                 status TEXT NOT NULL DEFAULT 'queued', started REAL, finished REAL,
-                result TEXT, error TEXT, error_code TEXT
+                result TEXT, error TEXT, error_code TEXT, schedule_id INTEGER
             )
         """)
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(tasks)")}
+        if "error_code" not in columns:
+            self.db.execute("ALTER TABLE tasks ADD COLUMN error_code TEXT")
+        if "schedule_id" not in columns:
+            # Old jobs have no reliable provenance. Never guess from prompt text.
+            self.db.execute("ALTER TABLE tasks ADD COLUMN schedule_id INTEGER")
         self.db.execute("""
-            CREATE TABLE IF NOT EXISTS schedules (
-                id INTEGER PRIMARY KEY, task TEXT NOT NULL, kind TEXT NOT NULL,
+            CREATE UNIQUE INDEX one_queued_per_schedule ON tasks(schedule_id)
+            WHERE status='queued' AND schedule_id IS NOT NULL
+        """)
+
+        # A removed rule's ID must never be reused while its jobs survive.
+        legacy = self.db.execute("PRAGMA table_info(schedules)").fetchone() is not None
+        if legacy:
+            self.db.execute("ALTER TABLE schedules RENAME TO schedules_old")
+        self.db.execute("""
+            CREATE TABLE schedules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, kind TEXT NOT NULL,
                 spec TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
-                next_due REAL NOT NULL, last_enqueued REAL, created REAL NOT NULL
+                next_due REAL NOT NULL, last_enqueued REAL, created REAL NOT NULL, last_error TEXT
             )
         """)
-        # Serialize upgrades when two CLI processes open a legacy home together.
-        if not self._has_error_code():
-            with self.db:
-                self.db.execute("BEGIN IMMEDIATE")
-                if not self._has_error_code():
-                    self.db.execute("ALTER TABLE tasks ADD COLUMN error_code TEXT")
-
-    def _has_error_code(self) -> bool:
-        return any(row["name"] == "error_code" for row in self.db.execute("PRAGMA table_info(tasks)"))
+        if legacy:
+            self.db.execute("""
+                INSERT INTO schedules(id,task,kind,spec,enabled,next_due,last_enqueued,created)
+                SELECT id,task,kind,spec,enabled,next_due,last_enqueued,created FROM schedules_old
+            """)
+            self.db.execute("DROP TABLE schedules_old")
+        self.db.execute("PRAGMA user_version=1")
 
     def enqueue(self, task: str, due: float) -> int:
         if not task.strip():
@@ -70,13 +101,14 @@ class State:
             raise ValueError("Schedule missing or already paused")
 
     def resume_schedule(self, schedule_id: int, now: float) -> None:
-        row = self.db.execute(
-            "SELECT kind, spec FROM schedules WHERE id=? AND enabled=0", (schedule_id,)).fetchone()
-        if row is None:
-            raise ValueError("Schedule missing or already enabled")
-        next_due = initial_due(row["kind"], row["spec"], now)
-        self.db.execute(
-            "UPDATE schedules SET enabled=1, next_due=? WHERE id=?", (next_due, schedule_id))
+        with self.write_transaction():
+            row = self.db.execute(
+                "SELECT kind, spec FROM schedules WHERE id=? AND enabled=0", (schedule_id,)).fetchone()
+            if row is None:
+                raise ValueError("Schedule missing or already enabled")
+            next_due = initial_due(row["kind"], row["spec"], now)
+            self.db.execute("UPDATE schedules SET enabled=1, next_due=?, last_error=NULL WHERE id=?",
+                            (next_due, schedule_id))
 
     def remove_schedule(self, schedule_id: int) -> None:
         cur = self.db.execute("DELETE FROM schedules WHERE id=?", (schedule_id,))
@@ -84,22 +116,30 @@ class State:
             raise ValueError("Unknown schedule")
 
     def materialize(self, now: float) -> list[int]:
-        """Turn due schedules into queued tasks. Missed runs collapse into one."""
+        """Keep at most one queued task per rule, advancing even when coalesced."""
         created = []
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
+        with self.write_transaction():
             rows = self.db.execute("""
                 SELECT id, task, kind, spec, next_due FROM schedules
                 WHERE enabled=1 AND next_due<=? ORDER BY next_due, id
             """, (now,)).fetchall()
             for row in rows:
-                cur = self.db.execute(
-                    "INSERT INTO tasks(task, due) VALUES (?, ?)", (row["task"], now))
-                created.append(cur.lastrowid)
-                next_due = advance_due(row["kind"], row["spec"], row["next_due"], now)
+                try:
+                    next_due = advance_due(row["kind"], row["spec"], row["next_due"], now)
+                except (ValueError, OverflowError, OSError) as exc:
+                    self.db.execute("UPDATE schedules SET enabled=0, last_error=? WHERE id=?",
+                                    (str(exc), row["id"]))
+                    continue
+                cur = self.db.execute("""
+                    INSERT INTO tasks(task, due, schedule_id) VALUES (?, ?, ?)
+                    ON CONFLICT(schedule_id) WHERE status='queued' AND schedule_id IS NOT NULL
+                    DO NOTHING
+                """, (row["task"], now, row["id"]))
+                if cur.rowcount:
+                    created.append(cur.lastrowid)
                 self.db.execute(
-                    "UPDATE schedules SET last_enqueued=?, next_due=? WHERE id=?",
-                    (now, next_due, row["id"]),
+                    "UPDATE schedules SET last_enqueued=COALESCE(?, last_enqueued), next_due=? WHERE id=?",
+                    (now if cur.rowcount else None, next_due, row["id"]),
                 )
         return created
 

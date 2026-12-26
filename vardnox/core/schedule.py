@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 
 MIN_INTERVAL = 60
 MAX_INTERVAL = 31536000
-_SEARCH_DAYS = 366 * 10
+_SEARCH_DAYS = 146097 + 1  # Full 400-year Gregorian cycle, including the final day.
 
 
 class CronError(ValueError):
@@ -116,7 +116,7 @@ def next_cron(spec: CronSpec, after: float) -> float:
                 if (actual.hour, actual.minute) != (hour, minute):
                     continue  # Nonexistent local time during a DST jump.
                 return stamp
-    raise CronError("Cron expression has no occurrence within 10 years")
+    raise CronError("Cron expression has no occurrence within 400 years")
 
 
 def validate_every(seconds: int) -> int:
@@ -127,7 +127,7 @@ def validate_every(seconds: int) -> int:
 
 def initial_due(kind: str, spec: str, now: float) -> float:
     if kind == "every":
-        return now + int(spec)
+        return now + validate_every(int(spec))
     if kind == "cron":
         return next_cron(parse_cron(spec), now)
     raise ValueError(f"Unknown schedule kind: {kind}")
@@ -135,7 +135,7 @@ def initial_due(kind: str, spec: str, now: float) -> float:
 
 def advance_due(kind: str, spec: str, previous: float, now: float) -> float:
     if kind == "every":
-        interval = int(spec)
+        interval = validate_every(int(spec))
         steps = max(1, int((now - previous) // interval) + 1)
         return previous + steps * interval
     if kind == "cron":

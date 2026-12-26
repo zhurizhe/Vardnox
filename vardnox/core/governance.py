@@ -19,6 +19,15 @@ def execution_timeout(config: dict) -> int:
     return seconds
 
 
+def current_timeout(home: Path, binding: object) -> int:
+    """Re-read policy after preflight without silently switching the harness."""
+    config = read_config(home)
+    timeout = execution_timeout(config)
+    if config.get("harness") != binding:
+        raise RuntimeError("Harness configuration changed. Restart the worker.")
+    return timeout
+
+
 def compose(home: Path, task: str) -> str:
     def read(name: str) -> str:
         return (home / name).read_text(encoding="utf-8").strip()

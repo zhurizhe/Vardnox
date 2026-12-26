@@ -78,9 +78,17 @@ vardnox schedule remove ID
 `--cron` accepts five fields (minute hour day month weekday) in the server's
 local time with one-minute resolution; day-of-month and weekday follow standard
 cron OR rules when both are restricted. Missed runs collapse into at most one
-immediate task when the worker resumes, then advance to the next future
-occurrence. Paused schedules are not materialized; resuming computes the next
-run from the current time. See the [failure policy draft](docs/failure-policy.zh-CN.md)
+immediate task when the worker resumes. Each rule can have only one queued
+task. While it waits, further triggers advance the schedule without adding
+copies. Pausing or removing a rule leaves existing tasks intact. Resuming
+calculates the next run from the current time. If the next run cannot be
+calculated, the worker pauses that rule and reports `last_error` in
+`schedule list`. Other rules and manual jobs continue normally.
+
+Stop old workers before upgrading. On first database access Vardnox upgrades
+the local schema in a transaction. Old tasks have no recorded schedule ID,
+so they are preserved as-is and do not count toward the new limit.
+See the [failure policy draft](docs/failure-policy.zh-CN.md)
 for scheduling and failure behavior.
 
 ## Run as a systemd user service
@@ -97,8 +105,10 @@ vardnox service uninstall
 enables and starts the unit. The unit runs `vardnox --home <home> work --execute`
 with `Restart=on-failure`, `RestartSec=30` and a start limit of 5 starts per
 10 minutes. `install` requires execution to be enabled and the harness preflight
-to pass, does not overwrite a unit it did not create, and rolls back on
-systemctl failure. To start at boot
+to pass and does not overwrite a unit it did not create. On systemctl failure,
+it attempts to restore the previous unit, enablement and running state and
+reports incomplete rollback. Status and uninstall work even after the Vardnox
+data directory has moved. To start at boot
 without an active login session, run `loginctl enable-linger $USER`. Logs are
 available with `journalctl --user -u vardnox.service`. Service management is
 systemd-only and not available on macOS.

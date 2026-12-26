@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ..home import initialize
 from . import service
-from .governance import compose, execution_timeout, read_config
+from .governance import compose, current_timeout, execution_timeout, read_config
 from .schedule import initial_due, normalize_cron, validate_every
 from .scheduler import work
 from .state import State
@@ -88,6 +88,13 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
                         help="allow real harness calls, which can consume quota")
     worker.add_argument("--once", action="store_true", help="process at most one due task")
     args = parser.parse_args(argv)
+    # The user unit outlives a moved or deleted Vardnox data directory.
+    if args.command == "service" and args.service_command == "status":
+        print("\n".join(service.status()))
+        return
+    if args.command == "service" and args.service_command == "uninstall":
+        print(f"Removed {service.uninstall()}")
+        return
     home = args.home.expanduser().resolve()
     if args.command == "init":
         info = initialize(home, harness_executable=args.harness_executable)
@@ -102,20 +109,16 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
         print(compose(home, args.task))
         return
     if args.command == "service":
-        if args.service_command == "install":
-            config = read_config(home)
-            execution_timeout(config)
-            load_harness(config).check()
-            path = service.install(home, config)
-            print(f"Installed {path}")
-            print(f"Service {service.SERVICE_NAME} enabled and started.")
-            print("Check status: vardnox service status")
-            print("Logs: journalctl --user -u vardnox.service")
-            print("For startup without an active login session: loginctl enable-linger $USER")
-        elif args.service_command == "status":
-            print("\n".join(service.status()))
-        elif args.service_command == "uninstall":
-            print(f"Removed {service.uninstall()}")
+        config = read_config(home)
+        execution_timeout(config)
+        load_harness(config).check()
+        current_timeout(home, config.get("harness"))
+        path = service.install(home, config)
+        print(f"Installed {path}")
+        print(f"Service {service.SERVICE_NAME} enabled and started.")
+        print("Check status: vardnox service status")
+        print("Logs: journalctl --user -u vardnox.service")
+        print("For startup without an active login session: loginctl enable-linger $USER")
         return
 
     state = State(home)
