@@ -23,12 +23,15 @@
 | `timeout` | 超过 `timeout_seconds` | `failed` | 终止子进程组后退出 |
 | `interrupted` | 操作员中断、服务停止或 worker 异常退出 | `interrupted` | 不重放 |
 | `process_exit`、`no_reply`、`invalid_reply` | Harness 退出码、空回复、编码错误 | `failed` | 退出，队列保留 |
+| `browser_busy` | 浏览器会话槽位已满（达到 `max_concurrent_sessions`） | `failed` | 退出，队列保留 |
 | `local_io`、`unknown` | 本地 I/O 或未分类异常 | `failed` | 退出，队列保留 |
 
 通用规则：
 
 - 任务失败后 worker 退出（前台 `work --execute` 退出码 1）；待执行任务保留在队列中；不自动重试。
 - 预检失败（`check` 失败、绑定缺失、配置非法、执行开关关闭）发生在领取之前，队列不变。
+  启用 `[browser]` 时，浏览器命令缺失、`--version`/`--help` 不兼容或运行时文件变化同样属于预检失败；
+  运行中修改 `[browser]` 也会在领取前停止 worker。
 - 超时或 Ctrl+C / SIGTERM 会终止子进程组；中断的任务不自动重放。
 - worker 被 SIGKILL 时，等待进程继续持有锁直到前台 Harness 退出，期间新 worker 被阻止；
   下次取得锁时把遗留 `running` 标为 `interrupted`，不重放原任务。
@@ -99,7 +102,7 @@ WantedBy=default.target
 
 ## 6. 配额与防失控
 
-已实现：单 worker 文件锁、串行队列、`timeout_seconds` 限制在 1–3600 秒、无自动重试、
+已实现：单 worker 文件锁、串行队列、`timeout_seconds` 限制在 1–3600 秒、浏览器会话槽位上限、无自动重试、
 周期最小 60 秒、错过触发合并、systemd 启动上限、`service install` 要求执行已显式开启。
 
 未实现（待确认）：每日调用次数或额度上限、失败告警、按周期规则的连续失败自动暂停。

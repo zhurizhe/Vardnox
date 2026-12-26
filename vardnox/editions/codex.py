@@ -9,6 +9,7 @@ import tempfile
 from contextlib import suppress
 from pathlib import Path
 
+from ..core.browser import Browser, session_slot
 from ..core.errors import TaskFailure
 
 
@@ -35,8 +36,9 @@ def _exit_failure(returncode: int, stderr) -> TaskFailure:
 
 
 class Codex:
-    def __init__(self, executable: str):
+    def __init__(self, executable: str, browser: Browser | None = None):
         self.executable = executable
+        self.browser = browser or Browser()
         self._checked = None
 
     def _probe(self, *args: str) -> str:
@@ -67,22 +69,37 @@ class Codex:
             if not version:
                 raise RuntimeError("Expected codex-cli in --version output")
             help_text = self._probe("exec", "--help")
-            for flag in ("--ephemeral", "--sandbox", "--skip-git-repo-check",
-                         "--output-last-message"):
+            required = ["--ephemeral", "--sandbox", "--skip-git-repo-check",
+                        "--output-last-message"]
+            if self.browser.enabled:
+                required.append("--config")
+            for flag in required:
                 if flag not in help_text:
                     raise RuntimeError(f"Codex exec help is missing {flag}")
             self._checked = (stamp, version.group(1))
         if self._checked[0] != stamp:
             raise RuntimeError("Codex executable changed. Restart the worker.")
-        return f"codex-cli {self._checked[1]} at {self.executable} (local CLI check only)"
+        message = f"codex-cli {self._checked[1]} at {self.executable} (local CLI check only)"
+        browser = self.browser.check()
+        return f"{message}\n{browser}" if browser else message
 
-    def run(self, prompt: str, workspace: Path, timeout: int, *, lock_fd: int) -> str:
+    def run(self, prompt: str, workspace: Path, timeout: int, *,
+            lock_fd: int, home: Path) -> str:
+        if self.browser.enabled:
+            with session_slot(home, self.browser.config.max_concurrent_sessions):
+                return self._run(prompt, workspace, timeout, lock_fd=lock_fd)
+        return self._run(prompt, workspace, timeout, lock_fd=lock_fd)
+
+    def _run(self, prompt: str, workspace: Path, timeout: int, *, lock_fd: int) -> str:
         with tempfile.TemporaryDirectory(prefix="vardnox-") as tmp:
             output = Path(tmp) / "reply.txt"
             command = [
                 self.executable, "exec", "--ephemeral", "--sandbox", "read-only",
-                "--skip-git-repo-check", "--output-last-message", str(output), "-",
+                "--skip-git-repo-check",
             ]
+            for key, value in self.browser.codex_overrides():
+                command.extend(["-c", f"{key}={value}"])
+            command.extend(["--output-last-message", str(output), "-"])
             with tempfile.TemporaryFile() as stderr, subprocess.Popen(
                 [sys.executable, str(Path(__file__).with_name("_wait.py")),
                  str(lock_fd), *command],

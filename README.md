@@ -133,6 +133,68 @@ and does not test login, model access or quota. Offline commands still work
 without a harness installed. To change the executable later, edit
 `[harness].executable` in `config.toml` and run `check` again.
 
+## Enable browser capability
+
+Vardnox can attach a browser MCP server to each harness invocation. It is
+disabled by default; new `config.toml` files include these defaults:
+
+```toml
+[browser]
+enabled = false
+headless = true
+max_concurrent_sessions = 1
+navigation_timeout_seconds = 30
+idle_timeout_seconds = 300
+```
+
+Set `enabled = true` and bind a Playwright MCP runtime. Install Playwright MCP
+and a Chromium build yourself (for example `@playwright/mcp` and
+`playwright install chromium`), then point `command` and `args` at them:
+
+```toml
+[browser]
+enabled = true
+headless = true
+max_concurrent_sessions = 1
+navigation_timeout_seconds = 30
+idle_timeout_seconds = 300
+command = "/path/to/node"
+args = [
+  "/path/to/@playwright/mcp/cli.js",
+  "--executable-path", "/path/to/chromium",
+]
+
+[browser.env]
+LD_LIBRARY_PATH = "/path/to/sysroot/lib"
+```
+
+`command` is required when enabled and accepts a command on PATH or an
+absolute path. `args` is the launcher prefix for the Playwright MCP CLI; do not
+put `--headless`, `--isolated`, `--timeout-navigation` or `--idle-timeout`
+there. `[browser.env]` is optional and applies only to the browser server
+process. Vardnox maps `headless` to `--headless` (omitted when false),
+always adds `--isolated`, and converts `navigation_timeout_seconds` and
+`idle_timeout_seconds` to milliseconds for `--timeout-navigation` and
+`--idle-timeout` (`0` disables idle closing). It injects the server as
+`vardnox_browser` for each Codex invocation with `-c` overrides, auto-approves
+its tools for non-interactive runs, and does not edit `~/.codex/config.toml`.
+Native MCP servers configured there remain Codex's own tools; remove any
+duplicate browser server (for example `[mcp_servers.playwright]`) if Vardnox
+should be the only browser path.
+
+Run `python3 -m vardnox check` to verify the browser runtime (`--version` and
+required `--help` flags) without starting a task. Browser-enabled workers check
+the runtime before claiming tasks and fail closed if it is missing or changes.
+Restart the worker after changing `[browser]`; a running worker stops before
+the next claim when the table changes. `max_concurrent_sessions` (1 to 16)
+caps active browser sessions with local slot locks; because the worker runs one
+task at a time, effective concurrency is at most 1, and a task fails with
+`browser_busy` if no slot is free. Sessions are isolated (`--isolated`,
+in-memory profile, no cookies persisted across tasks) and run with the
+worker's user and network privileges outside the Codex sandbox. Headed mode
+(`headless = false`) requires a display. Only enable browser access for tasks
+and pages you trust.
+
 ## Run a real task
 
 Review **all** queued tasks and the context first. Use a trusted, configured

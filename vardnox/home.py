@@ -34,7 +34,13 @@ def _default_config(executable: str) -> str:
         "timeout_seconds = 120\n\n"
         "[harness]\n"
         'name = "codex"\n'
-        f"executable = {quoted}\n"
+        f"executable = {quoted}\n\n"
+        "[browser]\n"
+        "enabled = false\n"
+        "headless = true\n"
+        "max_concurrent_sessions = 1\n"
+        "navigation_timeout_seconds = 30\n"
+        "idle_timeout_seconds = 300\n"
     )
 
 

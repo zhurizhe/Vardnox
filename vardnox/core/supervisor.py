@@ -11,7 +11,8 @@ from .state import State
 
 class Harness(Protocol):
     def check(self) -> str: ...
-    def run(self, prompt: str, workspace: Path, timeout: int, *, lock_fd: int) -> str: ...
+    def run(self, prompt: str, workspace: Path, timeout: int, *,
+            lock_fd: int, home: Path) -> str: ...
 
 
 HarnessLoader = Callable[[dict], Harness]
@@ -23,7 +24,7 @@ def execute(home: Path, state: State, harness: Harness, job, timeout: int, *, lo
             prompt = compose(home, job["task"])
         except (ValueError, OSError):
             raise TaskFailure("context", "Constitution or task context unavailable.") from None
-        result = harness.run(prompt, home / "workspaces", timeout, lock_fd=lock_fd)
+        result = harness.run(prompt, home / "workspaces", timeout, lock_fd=lock_fd, home=home)
     except KeyboardInterrupt:
         state.finish(job["id"], "interrupted", error="Stopped by operator", error_code="interrupted")
         raise

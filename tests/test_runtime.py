@@ -76,7 +76,8 @@ if sys.argv[1:] == ["exec", "--help"]:
             'executable = "codex"', f'executable = "{custom}"'))
         self.assertIn(str(custom), self.call("check"))
         self.assertFalse(self.capture.exists())
-        self.config.write_text(self.config.read_text().replace("false", "true"))
+        self.config.write_text(self.config.read_text().replace(
+            "execution_enabled = false", "execution_enabled = true"))
         key = self.call("enqueue", "run")
         self.tick()
         self.assertEqual(self.status(key)["result"], "reply")

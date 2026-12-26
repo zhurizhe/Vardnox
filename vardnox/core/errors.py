@@ -12,6 +12,7 @@ HINTS = {
     "invalid_reply": "Check that the harness writes its final message as UTF-8.",
     "local_io": "Check the executable, workspace and temporary directory permissions.",
     "interrupted": "Check for partial work before resubmitting.",
+    "browser_busy": "Wait for active browser sessions to finish, then resubmit the task.",
     "unknown": "Inspect the harness and workspace before resubmitting.",
 }
 

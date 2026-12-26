@@ -19,6 +19,7 @@ def work(home: Path, state: State, load_harness: HarnessLoader, *, once: bool) -
         config = read_config(home)
         execution_timeout(config)
         binding = config.get("harness")
+        browser_binding = config.get("browser")
         harness = load_harness(config)
         while True:
             harness.check()
@@ -27,7 +28,7 @@ def work(home: Path, state: State, load_harness: HarnessLoader, *, once: bool) -
                 state.materialize(now)
                 # Check after preflight, lock waits and cron calculation. On failure
                 # roll back new jobs and schedule advances together.
-                timeout = current_timeout(home, binding)
+                timeout = current_timeout(home, binding, browser_binding)
                 job = state.claim(now)
             if job is not None:
                 execute(home, state, harness, job, timeout, lock_fd=lock.fileno())

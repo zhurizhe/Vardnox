@@ -58,6 +58,7 @@ executable = "codex"
 | Schedule | `core/schedule.py` 解析 5 段 cron（本地时区、分钟粒度）和 `--every` 间隔，计算下一次到期时间并合并错过的触发 |
 | Service | `core/service.py` 生成并管理 systemd 用户单元，`install` 校验执行开关、写入单元、执行 `daemon-reload` 和 `enable --now`，失败时回滚 |
 | Governance | `core/governance.py` 每次领取前检查执行开关及超时，执行前加载当前宪法、身份、用户资料和目标 |
+| Browser | `core/browser.py` 解析并校验 `[browser]`，预检 Playwright MCP 运行时，生成注入 Codex 的 `vardnox_browser` MCP 配置，并用本地槽位锁限制并发浏览器会话 |
 | Memory | `core/memory.py` 读取用户维护的 MEMORY.md。回复只进入任务记录，不自动写成长期记忆 |
 | Supervisor | `core/supervisor.py` 通过 `Harness.run(prompt, workspace, timeout, lock_fd=...)` 调用适配器，记录结果或中断 |
 | State | `core/state.py` 用 SQLite 持久化任务、到期时间、开始与结束时间、状态、回复、错误以及周期规则 |
@@ -65,6 +66,49 @@ executable = "codex"
 适配器 `editions/codex.py` 将提示词写入标准输入，使用临时会话和只读沙箱，
 从临时文件读取最终回复。超时或操作员中断时终止子进程组。没有自动重试。
 退出码非零、超时或空回复会让任务失败并停止工作进程，避免连续消耗额度。
+启用 `[browser]` 时，适配器在每次 Codex 调用中追加 `-c mcp_servers.vardnox_browser...`
+覆盖项，并先占用一个浏览器会话槽位；不修改 `~/.codex/config.toml`。
+
+### 浏览器能力（[browser]）
+
+Vardnox 通过 Playwright MCP 为任务提供浏览器能力，配置位于 `config.toml` 的 `[browser]` 表：
+
+```toml
+[browser]
+enabled = false
+headless = true
+max_concurrent_sessions = 1
+navigation_timeout_seconds = 30
+idle_timeout_seconds = 300
+command = "/path/to/node"
+args = ["/path/to/@playwright/mcp/cli.js", "--executable-path", "/path/to/chromium"]
+
+[browser.env]
+LD_LIBRARY_PATH = "/path/to/sysroot/lib"
+```
+
+- `enabled` 默认 `false`。关闭时不注入任何浏览器 MCP 配置；旧配置缺少 `[browser]` 表同样视为关闭。
+- `headless`、`navigation_timeout_seconds`（1–3600）、`idle_timeout_seconds`（0–86400，0 表示关闭空闲回收）
+  分别映射到 `--headless`（`false` 时省略）、`--timeout-navigation` 与 `--idle-timeout`（毫秒）。
+  始终追加 `--isolated`，浏览器配置仅保存在内存，不跨任务保留登录态。
+- `command` 在启用时必填，接受 PATH 上的命令或绝对路径；`args` 是 Playwright MCP 启动参数前缀，
+  不得包含上述受管参数；`[browser.env]` 只传给浏览器 MCP 进程。`args` 中已有的绝对路径文件会纳入运行时变更检查。
+- `max_concurrent_sessions`（1–16）通过 `<home>/runtime/browser/sessions/slot-N.lock` 的 `flock`
+  非阻塞槽位限制同时运行的浏览器会话；槽位已满时任务以 `browser_busy` 失败。当前 worker 串行执行，
+  实际并发不超过 1。
+- 预检（`vardnox check`、worker 启动及每轮领取前）执行 `command args --version` 与 `--help`，
+  要求返回版本且包含 `--headless`、`--isolated`、`--timeout-navigation`、`--idle-timeout`；
+  启用浏览器时还要求 Codex `exec --help` 包含 `--config`。预检失败发生在领取前，队列保持不变。
+- 注入的 MCP 服务器名为 `vardnox_browser`，附带 `startup_timeout_sec = 30`、
+  `tool_timeout_sec = max(120, navigation_timeout_seconds * 2)` 和
+  `default_tools_approval_mode = "approve"`，使非交互 `codex exec` 可自动批准该服务器工具。
+- 运行中修改 `[browser]`、浏览器运行时文件变化或 Codex 可执行文件变化都会在下次领取前使 worker 退出，
+  需重启 worker；未领取任务保留在队列中。
+- 边界：模型通过 Codex 的 MCP 工具自主操作浏览器；Playwright MCP 运行在 Codex 沙箱之外，
+  具有 worker 用户与网络权限，可访问网页并生成页面快照/文件。Codex 原生配置中的其他 MCP 服务器
+  （如 `[mcp_servers.playwright]`）仍属 Harness 原生工具，不受 `[browser].enabled` 控制；
+  若要让 Vardnox 成为唯一浏览器入口，应移除原生重复配置。`headless = false` 需要可用显示环境。
+  浏览器进程随 Codex 进程组一起终止；主动脱离进程组的后台进程不在覆盖范围内。
 
 ### 排查执行失败
 
@@ -78,6 +122,7 @@ executable = "codex"
 | `auth`、`quota`、`rate_limit`、`network` | 登录凭据、账户用量、请求频率、网络连接 |
 | `timeout`、`interrupted` | 先检查任务是否已产生部分结果，再决定是否重新入队 |
 | `no_reply`、`invalid_reply` | 最终回复文件是否为空、编码是否为 UTF-8 |
+| `browser_busy` | 浏览器会话槽位已满（达到 `max_concurrent_sessions`），确认无遗留会话后重新提交 |
 | `process_exit`、`unknown` | 查看退出码或信号，检查本机 CLI 和工作环境 |
 
 Codex 非零退出时，适配器只分析标准错误末尾最多 8 KiB 内的最后一行。
@@ -168,7 +213,7 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 ├── tasks/state.sqlite3      # 任务首次入队或查询时创建
 ├── workspaces/              # Harness 工作目录
 ├── skills/                  # 预留，尚未自动安装
-└── runtime/                 # 本机工作锁，可重建
+└── runtime/                 # 本机工作锁与浏览器会话槽位，可重建
 ```
 
 迁移时停止工作进程和其他写入，确认旧 Harness 也已退出，复制除 runtime 外的整个
@@ -187,7 +232,7 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 
 - 本地单用户、可信目录。任务、回复和记忆明文存储。宪法作为提示词传入，硬限制只有程序实际检查和 Harness 实际执行的部分。只读参数无法替代对原生工具、钩子及数据外发的审查。
 - 预览展示 Vardnox 拼接的文本。入队后若资料发生变化，执行时使用新内容。Harness 还可能添加自身上下文。
-- 支持立即、延迟一次性任务和周期规则（`--every` 或 5 段 cron）。worker 为前台常驻进程；Linux 上可用 `service install` 安装 systemd 用户服务，macOS 与无 systemd 环境需自行保持进程运行。未接入 Web、消息渠道、浏览器或跨会话恢复。实际费用和剩余额度未知。
+- 支持立即、延迟一次性任务和周期规则（`--every` 或 5 段 cron）。worker 为前台常驻进程；Linux 上可用 `service install` 安装 systemd 用户服务，macOS 与无 systemd 环境需自行保持进程运行。浏览器能力通过 `[browser]` 配置与 Playwright MCP 注入接入；未接入 Web、消息渠道或跨会话恢复。实际费用和剩余额度未知。
 - 安装脚本面向 macOS/Linux 的 POSIX shell，当前仅在 macOS 验证；Linux 与 Windows 未验证。systemd 服务管理与失败策略目前只在 macOS 上用本地替身验证，Linux 真机行为待实测。
 - 失败策略草稿见 [failure-policy.zh-CN.md](failure-policy.zh-CN.md)；其中重启上限、错过合并等默认值待确认，通知渠道与额度上限尚未实现。
 - 本会话任务 2 已在当时版本完成一次 GPT-6 Luna / low 真实调用，回复 VARDNOX_OK 并落库，worker 耗时 15.25 秒。其后的错误分类、等待进程、预检清理、安装与首次设置、周期调度与服务管理改动已离线验证，当前版本尚未再次执行真实调用。实际额度消耗未知。

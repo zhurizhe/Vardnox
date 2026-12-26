@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..home import initialize
 from . import service
+from .browser import load_browser_config
 from .governance import compose, current_timeout, execution_timeout, read_config
 from .schedule import initial_due, normalize_cron, validate_every
 from .scheduler import work
@@ -47,6 +48,15 @@ def _init_report(home: Path, info: dict) -> str:
         lines.append("Execution is enabled in config.toml.")
     else:
         lines.append("Execution is disabled by default; review config.toml before enabling it.")
+    try:
+        browser = load_browser_config(config)
+    except ValueError:
+        lines.append("Browser: invalid [browser] configuration; run `vardnox check`.")
+    else:
+        if browser.enabled:
+            lines.append("Browser: enabled in config.toml; run `vardnox check` to verify the runtime.")
+        else:
+            lines.append("Browser: disabled in config.toml.")
     return "\n".join(lines)
 
 
@@ -112,7 +122,7 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
         config = read_config(home)
         execution_timeout(config)
         load_harness(config).check()
-        current_timeout(home, config.get("harness"))
+        current_timeout(home, config.get("harness"), config.get("browser"))
         path = service.install(home, config)
         print(f"Installed {path}")
         print(f"Service {service.SERVICE_NAME} enabled and started.")

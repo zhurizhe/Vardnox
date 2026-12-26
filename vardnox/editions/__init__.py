@@ -3,6 +3,7 @@
 import os
 import shutil
 
+from ..core.browser import Browser, load_browser_config
 from ..core.supervisor import Harness
 
 
@@ -25,4 +26,4 @@ def load_harness(config: dict) -> Harness:
 
     from .codex import Codex
 
-    return Codex(os.path.abspath(path))
+    return Codex(os.path.abspath(path), Browser(load_browser_config(config)))
