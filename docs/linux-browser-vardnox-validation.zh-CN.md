@@ -1,5 +1,7 @@
 # Linux 测试机 Vardnox 浏览器能力验收
 
+> 历史验收记录。结论仅适用于本文所列基线及运行条件。
+> 当前实现基线 `f47220c` 的 Linux 更新与常驻真实浏览器验收为 NOT_TESTED，见 [交接索引](handoff.zh-CN.md)。
 日期：2026-12-26（北京时间）  
 项目基线：`3f98238` 之上新增 `[browser]` 配置与浏览器能力注入（提交 `c60db36`）  
 最终状态：**PASS**——真实模型任务经 Vardnox worker 使用 Vardnox 注入的 `vardnox_browser` MCP 完成。
