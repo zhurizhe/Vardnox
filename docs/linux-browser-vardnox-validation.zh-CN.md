@@ -1,7 +1,7 @@
 # Linux 测试机 Vardnox 浏览器能力验收
 
 日期：2026-12-26（北京时间）  
-项目基线：`3f98238` 之上新增 `[browser]` 配置与浏览器能力注入（未提交工作区已验证）  
+项目基线：`3f98238` 之上新增 `[browser]` 配置与浏览器能力注入（提交 `c60db36`）  
 最终状态：**PASS**——真实模型任务经 Vardnox worker 使用 Vardnox 注入的 `vardnox_browser` MCP 完成。
 
 ## 1. 目标与范围
