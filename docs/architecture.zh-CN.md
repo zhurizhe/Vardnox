@@ -250,8 +250,9 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 
 离线迁移测试 `python3 -m unittest discover -s tests -p test_migration.py`
 使用临时目录验证停止写入后的复制、任务记录、SQLite 完整性及源和副本的独立性。
-尚未验证跨机器迁移、迁移后的服务恢复或运行中备份。含绝对路径的 Harness 配置可能需要
-在目标机修改。备份包含明文任务和个人资料，应限制访问。
+基线 `5fb2bb2` 已完成[macOS 到 Linux 的隔离跨机验证](migration-validation.zh-CN.md)，
+核对合成资料、六张应用表、待办单次执行及停写备份恢复。服务恢复与运行中备份仍未验证。
+含绝对路径的 Harness 配置可能需要在目标机修改。备份包含明文任务和个人资料，应限制访问。
 
 ## 当前限制与下一步
 
@@ -263,6 +264,8 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 - 源码基线 `2c6cda5` 已在隔离常驻 systemd worker 下完成一次 Codex/Kado 浏览器任务并落库。任务结束后仍有 4 个 Git 抓取进程，停止临时单元后退出。该次调用未采到 Node MCP 环境，默认密钥过滤行为仍为 NOT_TESTED。实际额度消耗未知。故障与浏览器实验中真实 Codex、真实 MCP 和 Harness 替身的范围见[运行时记录](linux-runtime-validation.zh-CN.md)。
 
 ## 后续设计（尚未实现）
+
+第 11 步已完成 [Gemini CLI 0.25.2 离线评估](harness-evaluation.zh-CN.md)，覆盖非交互调用、本地读文件、配置隔离和接入差异。当前实现仍只加载 Codex，新增适配器的优先级等待第 12 步决定。
 
 1. 增加第二个适配器时复用相同的检查、执行接口及个人数据。候选包括 DeepSeek、Gemini 和 WorkBuddy，逐个验证非交互能力、模型配置和分发条件。每个实例只加载所选适配器。
 2. 拟提供 `harness list`、`harness status` 和 `harness switch`。切换前暂停领取，等当前任务完成或由用户中止。先验证新环境再保存绑定，失败时保留原配置。切换后由用户复核待执行任务再恢复，原生会话不承诺迁移。
