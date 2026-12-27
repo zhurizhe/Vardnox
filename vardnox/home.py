@@ -40,7 +40,10 @@ def _default_config(executable: str) -> str:
         "headless = true\n"
         "max_concurrent_sessions = 1\n"
         "navigation_timeout_seconds = 30\n"
-        "idle_timeout_seconds = 300\n"
+        "idle_timeout_seconds = 300\n\n"
+        "[policy]\n"
+        "failure_threshold = 3\n"
+        "daily_call_limit = 10\n"
     )
 
 

@@ -88,7 +88,7 @@ calculated, the worker pauses that rule and reports `last_error` in
 Stop old workers before upgrading. On first database access Vardnox upgrades
 the local schema in a transaction. Old tasks have no recorded schedule ID,
 so they are preserved as-is and do not count toward the new limit.
-See the [failure policy draft](docs/failure-policy.zh-CN.md)
+See the [failure policy](docs/failure-policy.zh-CN.md)
 for scheduling and failure behavior.
 
 ## Run as a systemd user service
@@ -202,6 +202,83 @@ in-memory profile, no cookies persisted across tasks) and run with the
 worker's user and network privileges outside the Codex sandbox. Headed mode
 (`headless = false`) requires a display. Only enable browser access for tasks
 and pages you trust.
+
+## Failure gates and daily call limits
+
+Each home defaults to three consecutive failures and ten Harness call attempts
+per UTC calendar day. Existing homes receive the same defaults when `[policy]`
+is absent. To change them, add a separate table in `config.toml`:
+
+```toml
+[policy]
+failure_threshold = 3
+daily_call_limit = 10
+```
+
+Both values must be positive SQLite integers. Workers validate changes before
+claiming and, after acquiring the final database write lock, again before
+reserving a call. Invalid values stop execution. Changes do not erase usage or
+resume an existing failure pause. Raising the daily limit records a local event.
+
+```sh
+vardnox policy status
+vardnox policy events --after 0 --limit 100
+vardnox schedule list
+```
+
+`policy status` is the **last applied database snapshot**, including UTC day,
+used attempts, effective limits, consecutive failures, pause reasons, trigger
+task ID, blocked queued task IDs and rule counters. It does not apply unread
+file configuration, clear a pause or generate alerts. A worker applies valid
+file changes on its next poll; `check` validates configuration without charging
+a call. `policy events` reads durable safe metadata in event-ID order; use
+`--after` to continue after the last event seen. Events contain no task text,
+reply, native output, URLs, paths, environment values or credentials. They also
+print to the terminal/systemd journal on a best-effort basis; the database is
+the durable record. No external notifications are sent.
+
+Failures count only on the first `running` → `failed` transition, regardless of
+error category. Success resets the instance counter and the task's rule counter;
+interruption, cancellation and preflight failure neither increment nor reset
+counts. By default three consecutive failures across all tasks pause the
+instance. Each rule also pauses after three consecutive failures of its own,
+even if other tasks succeeded in between. Automatically paused rules retain queued tasks but
+skip claiming them, allowing other eligible work to continue. Ordinary manual
+`pause` and `remove` retain their previous behavior: already queued work remains
+eligible. An automatically paused rule with queued work cannot be removed until
+that work is cancelled or the rule is explicitly resumed.
+
+Review diagnostics and possible partial work, fix the cause, run `check`, and
+review or cancel queued tasks before explicitly resuming:
+
+```sh
+vardnox cancel TASK_ID              # only if that queued task should not run
+vardnox policy resume               # instance failures / corrected clock gate
+vardnox schedule resume RULE_ID     # that rule's counter and automatic pause
+```
+
+Instance and rule recovery are separate. Neither command retries old failed or
+interrupted jobs, refunds calls, nor bypasses the daily limit. Existing queued
+work can run after its gates are cleared. If systemd has hit its startup limit,
+its separate `reset-failed`/`start` procedure is still required.
+
+A call is charged transactionally **before entering `Harness.run`**, after
+context preparation. Context/preflight failures cost no attempts. Once charged,
+a failure, timeout, interrupted call, failed child launch or crash before the
+actual launch never refunds the attempt. This conservative limit can allow
+fewer actual executions; it does not bound tokens, provider requests or money.
+Manual and scheduled work share the same ledger. UTC midnight opens a new day
+without releasing failure pauses; a call finishing after midnight belongs to
+its reservation day. A clock rollback before the last charged UTC day latches
+a separate gate: correct the clock, review the ledger, then use `policy resume`.
+
+Paused or budget-exhausted workers keep the queue and wait locally without
+Harness preflight or repeated failure exits. `work --execute --once` returns
+normally with **Blocked, not executed** when gated; that message is not task
+success. State and safe events survive restarts. Existing SQLite databases are
+upgraded without replaying tasks or inventing historical calls; the migration
+day therefore has incomplete historical budget evidence. Accounting covers
+only this home, not direct Harness usage or another home/machine.
 
 ## Run a real task
 

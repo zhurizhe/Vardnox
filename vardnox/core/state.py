@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .errors import HINTS
+from .policy import Policy
 from .schedule import advance_due, initial_due
 
 
@@ -13,11 +14,14 @@ class State:
     def __init__(self, home: Path):
         self.db = sqlite3.connect(home / "tasks/state.sqlite3", isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+        self.policy = Policy(self.db)
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 2:
             # Two CLI processes may open an old home at the same time.
             with self.write_transaction():
                 if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
                     self._initialize_schema()
+                if self.db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                    self.policy.migrate()
 
     @contextmanager
     def write_transaction(self):
@@ -103,25 +107,34 @@ class State:
     def resume_schedule(self, schedule_id: int, now: float) -> None:
         with self.write_transaction():
             row = self.db.execute(
-                "SELECT kind, spec FROM schedules WHERE id=? AND enabled=0", (schedule_id,)).fetchone()
+                "SELECT kind, spec FROM schedules WHERE id=? AND (enabled=0 OR auto_pause_reason IS NOT NULL)", (schedule_id,)).fetchone()
             if row is None:
                 raise ValueError("Schedule missing or already enabled")
             next_due = initial_due(row["kind"], row["spec"], now)
-            self.db.execute("UPDATE schedules SET enabled=1, next_due=?, last_error=NULL WHERE id=?",
-                            (next_due, schedule_id))
+            self.db.execute("""UPDATE schedules SET enabled=1,next_due=?,last_error=NULL,
+                failure_count=0,last_failure_task_id=NULL,auto_pause_reason=NULL,auto_pause_task_id=NULL
+                WHERE id=?""", (next_due, schedule_id))
+            self.policy.event(now, "schedule_resumed", "manual_resume", schedule_id=schedule_id)
 
     def remove_schedule(self, schedule_id: int) -> None:
-        cur = self.db.execute("DELETE FROM schedules WHERE id=?", (schedule_id,))
-        if not cur.rowcount:
-            raise ValueError("Unknown schedule")
+        with self.write_transaction():
+            if self.db.execute("""SELECT 1 FROM schedules s WHERE id=? AND auto_pause_reason IS NOT NULL
+                AND EXISTS(SELECT 1 FROM tasks WHERE schedule_id=s.id AND status='queued')""",
+                               (schedule_id,)).fetchone():
+                raise ValueError("Automatically paused schedule has queued tasks; cancel them or resume first")
+            cur = self.db.execute("DELETE FROM schedules WHERE id=?", (schedule_id,))
+            if not cur.rowcount:
+                raise ValueError("Unknown schedule")
 
     def materialize(self, now: float) -> list[int]:
         """Keep at most one queued task per rule, advancing even when coalesced."""
         created = []
         with self.write_transaction():
+            if self.policy.reasons(now):
+                return []
             rows = self.db.execute("""
                 SELECT id, task, kind, spec, next_due FROM schedules
-                WHERE enabled=1 AND next_due<=? ORDER BY next_due, id
+                WHERE enabled=1 AND auto_pause_reason IS NULL AND next_due<=? ORDER BY next_due, id
             """, (now,)).fetchall()
             for row in rows:
                 try:
@@ -144,18 +157,30 @@ class State:
         return created
 
     def claim(self, now: float) -> sqlite3.Row | None:
+        if self.policy.reasons(now):
+            return None
         return self.db.execute("""
             UPDATE tasks SET status='running', started=?
-            WHERE id=(SELECT id FROM tasks WHERE status='queued' AND due<=?
-                      ORDER BY due, id LIMIT 1)
+            WHERE id=(SELECT t.id FROM tasks t LEFT JOIN schedules s ON t.schedule_id=s.id
+                      WHERE t.status='queued' AND t.due<=? AND s.auto_pause_reason IS NULL
+                      ORDER BY t.due,t.id LIMIT 1)
             RETURNING id, task
         """, (now, now)).fetchone()
 
     def finish(self, task_id: int, status: str, *, result=None, error=None, error_code=None) -> None:
-        self.db.execute("""
-            UPDATE tasks SET status=?, finished=?, result=?, error=?, error_code=?
-            WHERE id=? AND status='running'
-        """, (status, time.time(), result, error, error_code, task_id))
+        with self.write_transaction():
+            now = time.time()
+            row = self.db.execute("""UPDATE tasks SET status=?,finished=?,result=?,error=?,error_code=?
+                WHERE id=? AND status='running' RETURNING schedule_id""",
+                                  (status, now, result, error, error_code, task_id)).fetchone()
+            if row is not None:
+                self.policy.finished(task_id, row[0], status, error_code, now)
+
+    def reserve_attempt(self, task_id, settings):
+        with self.write_transaction():
+            now = time.time()
+            self.policy.configure(settings, now)
+            return self.policy.reserve(task_id, now)
 
     def recover(self) -> None:
         self.db.execute("""

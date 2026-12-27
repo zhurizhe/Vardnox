@@ -13,7 +13,8 @@ from . import service
 from .browser import load_browser_config
 from .governance import compose, current_timeout, execution_timeout, read_config
 from .schedule import initial_due, normalize_cron, validate_every
-from .scheduler import work
+from .policy import load_policy
+from .scheduler import report_events, work
 from .state import State
 from .supervisor import HarnessLoader
 
@@ -88,6 +89,13 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
                               ("resume", "resume a recurring task"),
                               ("remove", "remove a recurring task")):
         schedule_actions.add_parser(action, help=help_text).add_argument("id", type=int)
+    policies = commands.add_parser("policy", help="inspect durable gates and safe local events")
+    policy_actions = policies.add_subparsers(dest="policy_command", required=True)
+    policy_actions.add_parser("status", help="show durable counters, budget and blocked task IDs")
+    policy_events = policy_actions.add_parser("events", help="list safe local policy events")
+    policy_events.add_argument("--after", type=int, default=0)
+    policy_events.add_argument("--limit", type=int, default=100)
+    policy_actions.add_parser("resume", help="explicitly reset instance failures and a corrected clock gate")
     services = commands.add_parser("service", help="manage the systemd user service")
     service_actions = services.add_subparsers(dest="service_command", required=True)
     service_actions.add_parser("install", help="install and start the user service")
@@ -113,7 +121,9 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     if not (home / "config.toml").is_file():
         parser.error("Run init first")
     if args.command == "check":
-        print(load_harness(read_config(home)).check())
+        config = read_config(home)
+        load_policy(config)
+        print(load_harness(config).check())
         return
     if args.command == "preview":
         print(compose(home, args.task))
@@ -121,6 +131,7 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     if args.command == "service":
         config = read_config(home)
         execution_timeout(config)
+        load_policy(config)
         load_harness(config).check()
         current_timeout(home, config.get("harness"), config.get("browser"))
         path = service.install(home, config)
@@ -133,7 +144,20 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
 
     state = State(home)
     with closing(state.db):
-        if args.command == "enqueue":
+        if args.command == "policy":
+            if args.policy_command == "events":
+                if args.after < 0 or not 1 <= args.limit <= 1000:
+                    parser.error("--after must be nonnegative; --limit must be from 1 to 1000")
+                print(json.dumps(state.policy.events(args.after, args.limit), indent=2))
+            elif args.policy_command == "status":
+                print(json.dumps(state.policy.snapshot(time.time()), indent=2))
+            else:
+                cursor = state.db.execute("SELECT coalesce(max(id),0) FROM policy_events").fetchone()[0]
+                with state.write_transaction():
+                    state.policy.resume(time.time())
+                report_events(state, cursor)
+                print(json.dumps(state.policy.snapshot(time.time()), indent=2))
+        elif args.command == "enqueue":
             if not 0 <= args.delay <= 31536000:
                 parser.error("--delay must be between 0 and 31536000 seconds")
             print(state.enqueue(args.task, time.time() + args.delay))
@@ -154,7 +178,9 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
             elif args.schedule_command == "pause":
                 state.pause_schedule(args.id)
             elif args.schedule_command == "resume":
+                cursor = state.db.execute("SELECT coalesce(max(id),0) FROM policy_events").fetchone()[0]
                 state.resume_schedule(args.id, time.time())
+                report_events(state, cursor)
             elif args.schedule_command == "remove":
                 state.remove_schedule(args.id)
         elif args.command == "work":

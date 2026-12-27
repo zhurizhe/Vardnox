@@ -21,7 +21,11 @@ def execution_timeout(config: dict) -> int:
 
 def current_timeout(home: Path, binding: object, browser_binding: object) -> int:
     """Re-read policy after preflight without silently switching the harness."""
-    config = read_config(home)
+    return bound_timeout(read_config(home), binding, browser_binding)
+
+
+def bound_timeout(config: dict, binding: object, browser_binding: object) -> int:
+    """Validate one config snapshot, including the execution switch and binding."""
     timeout = execution_timeout(config)
     if config.get("harness") != binding:
         raise RuntimeError("Harness configuration changed. Restart the worker.")

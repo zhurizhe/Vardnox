@@ -26,7 +26,7 @@
   `[harness]` 表后运行 `check`。
 - `init` 输出列出新建文件、Harness 是否找到以及执行开关状态；真实执行始终默认关闭。
 - 已验证范围：macOS arm64 上 Python 3.11、3.13、3.15 的离线干净 venv 安装与
-  安装后入口运行（含 worker 执行本地替身并落库）；Linux 未验证。
+  安装后入口运行（含 worker 执行本地替身并落库）。Linux 当前版本验证见 [运行时记录](linux-runtime-validation.zh-CN.md)。
 
 ## 指定并检查 Harness
 
@@ -41,12 +41,16 @@ timeout_seconds = 120
 [harness]
 name = "codex"
 executable = "codex"
+
+[policy]
+failure_threshold = 3
+daily_call_limit = 10
 ```
 
 - `name` 指定适配器。`executable` 可省略，默认在 PATH 查找 codex。也可指定可信程序的绝对路径，例如 `"/opt/homebrew/bin/codex"`，不附加参数。
 - `python3 -m vardnox check` 执行指定程序的 `--version` 和 `exec --help`，每项最多 5 秒。只检查本机程序与必要选项，不提交任务，不验证登录、模型权限或额度。
 - 预检在独立进程组运行，超时或收到用户中断时终止该组并等待直接子进程退出。该清理覆盖同组派生进程，不覆盖主动脱离该组的后台进程或工作进程遭 SIGKILL 的情况。
-- 工作进程启动时执行同一检查，失败则退出，待执行任务保留在队列里。运行中固定使用已检查的绝对路径，空闲时不重复启动 CLI。每轮预检、取得数据库写锁和计算到期任务后，在领取前重新读取执行开关、超时和绑定。关闭执行、配置无效或绑定变化时回滚本轮入队和规则推进并退出。已领取的任务如需中断，应停止 worker。
+- 工作进程先检查本地策略。实例暂停或日预算耗尽时等待，获准后才执行 Harness 预检。预检失败则退出，待执行任务保留在队列里。运行中固定使用已检查的绝对路径，空闲时不重复启动 CLI。每轮预检、取得数据库写锁和计算到期任务后，在领取前重新读取执行开关、超时和绑定。关闭执行、配置无效或绑定变化时回滚本轮入队和规则推进并退出。已领取的任务如需中断，应停止 worker。
 - 未安装 Harness 仍可初始化、预览、入队、查询和取消。执行真实任务仍须同时开启顶层 `execution_enabled` 并传入 `work --execute`。
 
 ## 一次任务如何执行
@@ -54,13 +58,14 @@ executable = "codex"
 | 模块 | 已实现的边界 |
 | --- | --- |
 | Gateway | `core/gateway.py` 提供本地 CLI，支持初始化（含首次 Harness 检测）、预览、入队、查询、取消、周期规则管理和 systemd 服务管理，以及启动工作进程 |
-| Scheduler | `core/scheduler.py` 以文件锁限制每个数据目录只有一个工作进程。每轮先把到期周期规则物化为任务，再按到期时间、ID 顺序串行领取；空闲时每两秒检查一次 |
+| Scheduler | `core/scheduler.py` 以文件锁限制每个数据目录只有一个工作进程。策略放行后才生成到期任务，按到期时间、ID 顺序领取可运行任务；空闲时每两秒检查一次 |
+| Policy | `core/policy.py` 管理实例及周期规则连续失败计数、人工恢复、UTC 日调用预算和本地事件。与任务共用同一 SQLite 数据库 |
 | Schedule | `core/schedule.py` 解析 5 段 cron（本地时区、分钟粒度）和 `--every` 间隔，计算下一次到期时间并合并错过的触发 |
 | Service | `core/service.py` 生成并管理 systemd 用户单元，`install` 校验执行开关、写入单元、执行 `daemon-reload` 和 `enable --now`，失败时回滚 |
 | Governance | `core/governance.py` 每次领取前检查执行开关及超时，执行前加载当前宪法、身份、用户资料和目标 |
 | Browser | `core/browser.py` 解析并校验 `[browser]`，预检 Playwright MCP 运行时，生成注入 Codex 的 `vardnox_browser` MCP 配置，并用本地槽位锁限制并发浏览器会话 |
 | Memory | `core/memory.py` 读取用户维护的 MEMORY.md。回复只进入任务记录，不自动写成长期记忆 |
-| Supervisor | `core/supervisor.py` 通过 `Harness.run(prompt, workspace, timeout, lock_fd=...)` 调用适配器，记录结果或中断 |
+| Supervisor | `core/supervisor.py` 在上下文就绪后、进入 `Harness.run` 前提交调用记录。占额后崩溃也不退款。调用结束后记录结果或中断 |
 | State | `core/state.py` 用 SQLite 持久化任务、到期时间、开始与结束时间、状态、回复、错误以及周期规则 |
 
 适配器 `editions/codex.py` 将提示词写入标准输入，使用临时会话和只读沙箱，
@@ -182,8 +187,20 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 - cron 最多搜索一个完整的 400 年公历周期。规则推进失败时只暂停该规则，
   `schedule list` 的 `last_error` 保留原因，成功恢复后清空。
 - 夏令时切换时段按本地墙上时间计算，可能出现一次跳过或重复，不做额外补偿。
-- 周期任务失败后遵循与手工任务相同的失败路径；规则保持启用，下一次到期仍会入队。
-  完整策略见[失败策略（草稿）](failure-policy.zh-CN.md)。
+- 周期任务失败同时计入该规则和实例的连续失败次数，手工任务只计入实例。默认连续失败 3 次暂停对应范围。
+  规则因连续失败自动暂停时，已排队的任务也会被跳过，其他可运行任务不受队首阻塞。
+  这与只停止后续入队的手工暂停有别。完整规则见[失败与额度策略](failure-policy.zh-CN.md)。
+
+### 调用预算与恢复
+
+每个数据目录默认每天可尝试调用 Harness 10 次，UTC 零点换日。准备上下文失败不占额。
+调用记录按任务 ID 唯一保存，子进程启动失败、超时和中断不退还额度。一次尝试可包含多次供应商请求。
+升级前停止旧 worker，备份停止写入的数据目录。首次打开旧库时升级结构，保留历史数据，旧任务不追溯计费。
+不要用旧版 worker 继续消费升级后的队列，旧程序不会检查新增保护。
+
+用 `vardnox policy status` 查看用量与暂停原因，`vardnox policy events` 查看本地事件。
+修复原因并核对待执行任务后，用 `vardnox policy resume` 恢复实例，`vardnox schedule resume ID` 恢复单条规则。
+两者分别生效，不会清空当日用量或重放失败任务。日预算耗尽后自动等到次日，失败暂停不会随换日解除。
 
 ### 系统服务（systemd 用户服务）
 
@@ -203,8 +220,9 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 - 用户级服务开机自启需 `loginctl enable-linger <user>`。日志使用
   `journalctl --user -u vardnox.service`。单元文件不在数据目录内，迁移后需在目标机重新执行
   `service install`。
-- 测试用本地替身 `systemctl` 验证单元内容、调用序列、拒绝与回滚；Linux 真机上的
-  systemd 行为尚未实测。
+- 本地测试用 `systemctl` 替身验证单元内容、调用序列、拒绝与回滚。Linux 测试机已验证
+  [旧版服务安装与卸载](linux-systemd-validation.zh-CN.md)及[当前版本隔离单元的联调与恢复](linux-runtime-validation.zh-CN.md)。
+  600 秒内的 5 次限制按启动次数计算，包含首次启动和领取前预检失败的启动。
 
 ## 用户数据与迁移
 
@@ -232,7 +250,7 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 
 离线迁移测试 `python3 -m unittest discover -s tests -p test_migration.py`
 使用临时目录验证停止写入后的复制、任务记录、SQLite 完整性及源和副本的独立性。
-尚未验证跨机器迁移、系统服务或运行中备份。含绝对路径的 Harness 配置可能需要
+尚未验证跨机器迁移、迁移后的服务恢复或运行中备份。含绝对路径的 Harness 配置可能需要
 在目标机修改。备份包含明文任务和个人资料，应限制访问。
 
 ## 当前限制与下一步
@@ -240,9 +258,9 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 - 本地单用户、可信目录。任务、回复和记忆明文存储。宪法作为提示词传入，硬限制只有程序实际检查和 Harness 实际执行的部分。只读参数无法替代对原生工具、钩子及数据外发的审查。
 - 预览展示 Vardnox 拼接的文本。入队后若资料发生变化，执行时使用新内容。Harness 还可能添加自身上下文。
 - 支持立即、延迟一次性任务和周期规则（`--every` 或 5 段 cron）。worker 为前台常驻进程；Linux 上可用 `service install` 安装 systemd 用户服务，macOS 与无 systemd 环境需自行保持进程运行。浏览器能力通过 `[browser]` 配置与 Playwright MCP 注入接入；未接入 Web、消息渠道或跨会话恢复。实际费用和剩余额度未知。
-- 安装脚本面向 macOS/Linux 的 POSIX shell，当前仅在 macOS 验证；Linux 与 Windows 未验证。systemd 服务管理与失败策略目前只在 macOS 上用本地替身验证，Linux 真机行为待实测。
-- 失败策略草稿见 [failure-policy.zh-CN.md](failure-policy.zh-CN.md)；其中重启上限、错过合并等默认值待确认，通知渠道与额度上限尚未实现。
-- 本会话任务 2 已在当时版本完成一次 GPT-6 Luna / low 真实调用，回复 VARDNOX_OK 并落库，worker 耗时 15.25 秒。其后的错误分类、等待进程、预检清理、安装与首次设置、周期调度与服务管理改动已离线验证，当前版本尚未再次执行真实调用。实际额度消耗未知。
+- 安装脚本面向 macOS/Linux 的 POSIX shell。Linux 基线 77 项测试与第 8 步隔离候选包 103 项测试均通过，离线冒烟通过；隔离 systemd 启停、故障恢复与启动限流已实测。Windows 与开机自启未验证。
+- [失败与额度策略](failure-policy.zh-CN.md)只限制本实例的 Harness 尝试次数。告警仅在本地保存和输出，未接入外部通知。
+- 源码基线 `2c6cda5` 已在隔离常驻 systemd worker 下完成一次 Codex/Kado 浏览器任务并落库。任务结束后仍有 4 个 Git 抓取进程，停止临时单元后退出。该次调用未采到 Node MCP 环境，默认密钥过滤行为仍为 NOT_TESTED。实际额度消耗未知。故障与浏览器实验中真实 Codex、真实 MCP 和 Harness 替身的范围见[运行时记录](linux-runtime-validation.zh-CN.md)。
 
 ## 后续设计（尚未实现）
 

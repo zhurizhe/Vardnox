@@ -280,6 +280,8 @@ if sys.argv[1:] == ["exec", "--help"]:
 
     def test_fail_closed(self):
         self.enable()
+        # Independent diagnostic cases must not trip the default failure gate.
+        self.config.write_text(self.config.read_text() + "[policy]\nfailure_threshold = 100\n")
         for code, reason, category in [
             ("raise SystemExit(7)", "code 7", "process_exit"),
             ("import os, signal; os.kill(os.getpid(), signal.SIGKILL)", "signal 9", "process_exit"),
@@ -301,6 +303,7 @@ if sys.argv[1:] == ["exec", "--help"]:
 
     def test_cli_failures_keep_only_safe_diagnostics(self):
         self.enable()
+        self.config.write_text(self.config.read_text() + "[policy]\nfailure_threshold = 100\n")
         for detail, category in [
             ("ERROR: status 401 Unauthorized", "auth"),
             ("ERROR: status 429 insufficient_quota", "quota"),
