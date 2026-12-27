@@ -30,11 +30,11 @@ stream_max_retries = 0
 
 ## 异常处理实测
 
-隔离目录 /home/vardnox/.local/state/vardnox-kado-validation-20261226-173256/ 保存 summary.json 和测试数据库。测试显式移除 KADO_API_KEY，使用真实 Codex 二进制，在隔离 Vardnox 数据目录启用执行并提交两个任务。
+隔离目录 <KADO_MISSING_KEY_EVIDENCE_DIR>/ 保存 summary.json 和测试数据库。测试显式移除 KADO_API_KEY，使用真实 Codex 二进制，在隔离 Vardnox 数据目录启用执行并提交两个任务。
 
 第一项任务执行失败，worker 退出码 1，数据库 status=failed、result=null、error_code=process_exit，诊断为 Codex exited with code 1。第二项任务保持 queued。缺失凭据当前被归为通用进程退出，未细分为 auth。失败记录与诊断不含原生 CLI 输出或密钥。
 
-首次异常测试的隔离初始化未指定可执行文件，非登录 SSH 的 PATH 缺少 ~/.local/bin，因而未触发预期任务执行。修正测试命令，显式指定 --harness-executable /home/vardnox/.local/bin/codex 后通过上述验证。
+首次异常测试的隔离初始化未指定可执行文件，非登录 SSH 的 PATH 缺少 ~/.local/bin，因而未触发预期任务执行。修正测试命令，显式指定 --harness-executable <CODEX_EXECUTABLE> 后通过上述验证。
 
 ## 密钥就绪前的待办（历史）
 
@@ -55,7 +55,7 @@ vardnox work --execute --once
 vardnox status 1
 ```
 
-任务 1 的 worker 退出码为 0，耗时约 19.87 秒，status=succeeded，result=VARDNOX_KADO_OK，error 和 error_code 均为空。直接查询正式 tasks/state.sqlite3 得到相同记录，PRAGMA integrity_check 返回 ok。证据保存在服务器 /home/vardnox/.local/state/vardnox-kado-live-20261226-173519/summary.json，修改前应用配置保存在同目录 config.before.toml。
+任务 1 的 worker 退出码为 0，耗时约 19.87 秒，status=succeeded，result=VARDNOX_KADO_OK，error 和 error_code 均为空。直接查询正式 tasks/state.sqlite3 得到相同记录，PRAGMA integrity_check 返回 ok。证据保存在服务器 <KADO_LIVE_EVIDENCE_DIR>/summary.json，修改前应用配置保存在同目录 config.before.toml。
 
 ### 异常处理
 
@@ -67,7 +67,7 @@ vardnox status 1
 | 提供方地址改为 http://127.0.0.1:9/v1 | 约 30 秒后由 Vardnox 超时终止，任务 failed，error_code=timeout。未得到独立 network 分类 |
 | 真实提供方、合法密钥，应用超时设为 1 秒 | 约 1 秒后 worker 退出 1，任务 failed，error_code=timeout |
 
-三组失败均无成功结果，后续哨兵任务保持 queued，数据库完整性通过。证据在服务器 /home/vardnox/.local/state/vardnox-kado-faults-20261226-173606/summary.json 和各场景数据库。
+三组失败均无成功结果，后续哨兵任务保持 queued，数据库完整性通过。证据在服务器 <KADO_FAULT_EVIDENCE_DIR>/summary.json 和各场景数据库。
 
 最终复查正式数据中只有成功任务 1，执行开关为 true，未发现残留 Codex 原生进程。本轮使用一次性 worker，未启动常驻服务。以后从登录 shell 运行可加载 ~/.profile 中的密钥，systemd 服务仍需单独注入环境。
 

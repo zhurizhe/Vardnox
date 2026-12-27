@@ -22,32 +22,32 @@
 
 | 组件 | 版本 | 位置与来源 |
 | --- | --- | --- |
-| Node.js | v22.24.0 | `~/.local/share/node`，官方 Linux x64 包经 npmmirror 下载并校验 SHA-256；`~/.local/bin/{node,npm,npx}` 为符号链接 |
+| Node.js | v22.24.0 | `<NODE_INSTALL_DIR>`，官方 Linux x64 包经 npmmirror 下载并校验 SHA-256；`~/.local/bin/{node,npm,npx}` 为符号链接 |
 | npm | 10.9.9 | 随 Node.js |
-| `@playwright/mcp` | 0.0.88 | `~/.local/share/playwright-mcp`，经 npmmirror 安装（`--save-exact`） |
+| `@playwright/mcp` | 0.0.88 | `<PLAYWRIGHT_MCP_INSTALL_DIR>`，经 npmmirror 安装（`--save-exact`） |
 | Playwright（MCP 依赖） | 1.67.0-alpha-2026-12-17 | 随 `@playwright/mcp` 安装 |
 | Chromium | 161.0.8219.4（`chromium-1260`） | 复用 `~/.cache/ms-playwright` 已有浏览器，通过 `--executable-path` 指定 |
-| 系统库 | 预解包 sysroot | 复用 `~/playwright-verify/sysroot`，通过 MCP 进程环境 `LD_LIBRARY_PATH` 提供 |
+| 系统库 | 预解包 sysroot | 复用 `<BROWSER_SYSROOT>`，通过 MCP 进程环境 `LD_LIBRARY_PATH` 提供 |
 
 ## 3. 配置变更
 
 ### 3.1 Codex 原生 MCP 配置
 
-备份原文件为证据目录下的 `config.before.toml`，在 `~/.codex/config.toml` 追加：
+备份原文件为证据目录下的 `config.before.toml`，在 `~/.codex/config.toml` 追加以下配置。实测路径以占位符表示。
 
 ```toml
 [mcp_servers.playwright]
-command = "/home/vardnox/.local/share/node/bin/node"
+command = "<NODE_EXECUTABLE>"
 args = [
-  "/home/vardnox/.local/share/playwright-mcp/node_modules/@playwright/mcp/cli.js",
+  "<PLAYWRIGHT_MCP_CLI>",
   "--headless",
   "--isolated",
   "--executable-path",
-  "/home/vardnox/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome",
+  "<CHROMIUM_EXECUTABLE>",
   "--timeout-navigation",
   "120000",
   "--output-dir",
-  "/home/vardnox/.local/state/vardnox-browser-mcp-20261226/output",
+  "<BROWSER_MCP_EVIDENCE_DIR>/output",
   "--save-session",
 ]
 startup_timeout_sec = 30
@@ -55,7 +55,7 @@ tool_timeout_sec = 180
 default_tools_approval_mode = "approve"
 
 [mcp_servers.playwright.env]
-LD_LIBRARY_PATH = "/home/vardnox/playwright-verify/sysroot/usr/lib/x86_64-linux-gnu"
+LD_LIBRARY_PATH = "<BROWSER_LIBRARY_DIR>"
 ```
 
 说明：
@@ -107,7 +107,7 @@ LD_LIBRARY_PATH = "/home/vardnox/playwright-verify/sysroot/usr/lib/x86_64-linux-
 
 ### 4.4 真实调用浏览器的证据
 
-- 验收运行对应新的 MCP 会话目录 `output/session-1798280261391/session.md`（571 KB），共记录 **11 次工具调用**：
+- 验收运行对应新的 MCP 会话目录 `output/<ACCEPTANCE_SESSION>/session.md`（571 KB），共记录 **11 次工具调用**：
   - 6 次 `browser_navigate`：依次打开 `https://github.com/trending` 及上述 5 个项目主页；
   - 5 次 `browser_find`：在 Trending 与项目主页快照中检索 `stars today`、`Skills`、`Highlights`、`features`、`palette` 等关键词。
 - 每次导航结果均包含对应页面 URL、页面标题与页面快照；任务提示中未指定任何工具名，由模型自行选择 `browser_navigate` 与 `browser_find`。
@@ -117,11 +117,11 @@ LD_LIBRARY_PATH = "/home/vardnox/playwright-verify/sysroot/usr/lib/x86_64-linux-
 
 ## 5. 证据位置
 
-服务器 `/home/vardnox/.local/state/vardnox-browser-mcp-20261226/`：
+服务器 `<BROWSER_MCP_EVIDENCE_DIR>/`：
 
 - `summary.json`：版本、配置变更、任务记录、工具调用与对照数据的汇总。
-- `output/session-1798280261391/session.md`：验收任务的 Playwright MCP 完整会话日志。
-- `output/session-1798280203213/session.md`：诊断运行会话日志。
+- `output/<ACCEPTANCE_SESSION>/session.md`：验收任务的 Playwright MCP 完整会话日志。
+- `output/<DIAGNOSTIC_SESSION>/session.md`：诊断运行会话日志。
 - `ground_truth/trending.html`、`trending.json`：独立抓取的 Trending 对照数据。
 - `diag1/events.jsonl`、`diag1/stderr.log`：诊断 `codex exec --json` 事件流。
 - `mcp_probe.py`、`inspect_sessions.py`、`verify_result.py`、`make_summary.py`：探测与核验脚本。

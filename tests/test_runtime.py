@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import tomllib
@@ -173,6 +174,24 @@ if sys.argv[1:] == ["exec", "--help"]:
         self.assertEqual(self.capture.read_text(), preview)
         self.assertEqual(self.status(key)["result"], "reply")
         self.assertEqual(self.status(key)["status"], "succeeded")
+
+    def test_existing_home_is_made_private_without_losing_data(self):
+        key = self.call("enqueue", "existing task")
+        config = self.config.read_bytes()
+        for command in [("init",), ("status", key)]:
+            with self.subTest(command=command[0]):
+                self.home.chmod(0o755)
+                self.call(*command)
+                self.assertEqual(stat.S_IMODE(self.home.stat().st_mode), 0o700)
+                self.assertEqual(self.config.read_bytes(), config)
+                self.assertEqual(self.status(key)["task"], "existing task")
+
+    def test_init_secures_precreated_home_before_use(self):
+        home = self.home.with_name("precreated")
+        home.mkdir()
+        home.chmod(0o777)
+        self.call_home(home, "init")
+        self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700)
 
     def test_init_without_codex_keeps_offline_commands_working(self):
         fresh = self.home.parent / "fresh"

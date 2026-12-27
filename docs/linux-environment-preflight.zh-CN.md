@@ -21,7 +21,7 @@
 - 尝试 SSH（目标为用户提供的内网地址，此处脱敏）：
 
 ```sh
-ssh -o BatchMode=yes -o ConnectTimeout=8 vardnox@<LAN_IP> 'hostname; id; cat /etc/os-release; uname -a; nproc; free -h; swapon --show; df -h /; ...'
+ssh -o BatchMode=yes -o ConnectTimeout=8 <SSH_USER>@<LAN_IP> 'hostname; id; cat /etc/os-release; uname -a; nproc; free -h; swapon --show; df -h /; ...'
 ```
 
 远程命令还包括 CPU 架构及软件清单、Python/Git/Node/npm 版本、systemd 状态和无交互 sudo 检查；连接未建立，因此这些远程命令均未执行。
@@ -75,18 +75,18 @@ SSH exit: 255
 ## 6. 同日重新核查
 
 - 当前 HEAD 仍为 `3f982386381eab569db51cd6fade036b1eff39b0`，执行前仅本验收记录为未跟踪文件。
-- 再次使用 `ssh -o BatchMode=yes -o ConnectTimeout=8 vardnox@<LAN_IP>` 发起连接，并附带系统版本、架构、资源、软件路径和非交互 sudo 的只读清点命令。SSH 再次以退出码 `255` 结束，错误仍为 `Operation not permitted`；没有执行任何远程命令。
+- 再次使用 `ssh -o BatchMode=yes -o ConnectTimeout=8 <SSH_USER>@<LAN_IP>` 发起连接，并附带系统版本、架构、资源、软件路径和非交互 sudo 的只读清点命令。SSH 再次以退出码 `255` 结束，错误仍为 `Operation not permitted`；没有执行任何远程命令。
 - 重新核对 README、部署架构和交接文档、`pyproject.toml`、安装脚本、Codex 适配器及 systemd 用户服务实现，确认第 3 节最小依赖与当前 HEAD 一致。
 - 当前会话的网络访问受限，不能在本轮通过授权的执行途径访问此内网 SSH 端口。恢复条件是使用具备内网访问权限的执行环境；这并不要求修改服务器 SSH 配置。
 - 未安装软件、未改变服务器配置、未部署项目、未运行模型任务；验收仍为 **BLOCKED**。
 
 ## 7. 获准访问内网后的实测
 
-基线仍为 `3f982386381eab569db51cd6fade036b1eff39b0`。初次在受限环境直接连接返回退出码 255 和 `Operation not permitted`。取得内网访问授权后，`ssh -o BatchMode=yes -o ConnectTimeout=8 vardnox@<LAN_IP>` 成功登录并执行远程命令。
+基线仍为 `3f982386381eab569db51cd6fade036b1eff39b0`。初次在受限环境直接连接返回退出码 255 和 `Operation not permitted`。取得内网访问授权后，`ssh -o BatchMode=yes -o ConnectTimeout=8 <SSH_USER>@<LAN_IP>` 成功登录并执行远程命令。
 
 | 检查命令 | 实测结果 |
 | --- | --- |
-| `id` | 登录账号 `vardnox`，UID 1000 |
+| `id` | 已确认登录账号和 UID（已脱敏） |
 | `cat /etc/os-release`、`uname -mr`、`wslinfo --networking-mode` | Ubuntu 24.04.5 LTS，内核 6.18.58.1-microsoft-standard-WSL2，x86_64，mirrored |
 | `nproc`、`free -h`、`df -h /` | 2 vCPU，3.8 GiB 可见内存，1.0 GiB Swap，根文件系统可用 955 GiB |
 | `git --version`、`curl --version`、`command -v` | Git 2.43.0、curl 8.5.0，已有 tar、xz、rsync。初始未发现 Codex、Node、npm、pnpm、pip、pipx、uv、Docker 或 psql |
@@ -100,7 +100,7 @@ SSH exit: 255
 
 官方安装脚本入口 `curl -fsSL https://chatgpt.com/codex/install.sh` 在服务器上连接超时，退出 28。GitHub Releases API 首次在 12 秒内未收全，改用 `curl -fsSL --compressed --connect-timeout 10 --max-time 60 https://api.github.com/repos/openai/codex/releases/latest` 后取得发布包地址及 SHA-256。
 
-服务器直接下载约 121 MiB 的发布包时，近 5 分钟仅收到约 521 KiB。改用本机下载，首次 85 秒超时后以 `curl -sSfL -C - --connect-timeout 15 --max-time 240 <ASSET_URL> -o /tmp/vardnox-codex-0.180.0.tar.gz` 成功续传。随后取消服务器直下载。发布包为 [rust-v0.180.0 的 Linux x86_64 musl 构件](https://github.com/openai/codex/releases/tag/rust-v0.180.0)，SHA-256 为 `5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008`。
+服务器直接下载约 121 MiB 的发布包时，近 5 分钟仅收到约 521 KiB。改用本机下载，首次 85 秒超时后以 `curl -sSfL -C - --connect-timeout 15 --max-time 240 <ASSET_URL> -o <LOCAL_ARCHIVE>` 成功续传。随后取消服务器直下载。发布包为 [rust-v0.180.0 的 Linux x86_64 musl 构件](https://github.com/openai/codex/releases/tag/rust-v0.180.0)，SHA-256 为 `5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008`。
 
 本机用 `shasum -a 256` 检查，随后通过 SSH 标准输入传到服务器临时目录，`sha256sum -c` 返回 `codex.tar.gz: OK`。用 `tar -xOzf codex.tar.gz codex-x86_64-unknown-linux-musl > codex` 解包，检查版本及帮助后，执行 `install -D -m 755 codex "$HOME/.local/bin/codex"`。安装后的 `codex --version` 返回 `codex-cli 0.180.0`，登录 shell 可从 PATH 找到该命令。安装前对同一二进制运行的 `codex exec --help` 确认支持 `--ephemeral`、`--sandbox`、`--skip-git-repo-check`、`--output-last-message`。未配置凭据或发起模型请求。
 
@@ -112,7 +112,7 @@ SSH exit: 255
 
 **最终状态：PASS，满足当前 Vardnox 版本的 Linux 测试部署环境要求。**
 
-用户确认已在服务器安装 `python3-venv`。通过 `ssh -o BatchMode=yes vardnox@<LAN_IP>` 复验，整组检查退出码为 0。
+用户确认已在服务器安装 `python3-venv`。通过 `ssh -o BatchMode=yes <SSH_USER>@<LAN_IP>` 复验，整组检查退出码为 0。
 
 | 验收命令 | 实测结果 |
 | --- | --- |

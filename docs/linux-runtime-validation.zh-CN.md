@@ -13,13 +13,13 @@
 
 ### 证据和复验
 
-测试机隔离源码位于 `~/vardnox-src-2c6cda5`，受限证据目录为 `~/.local/state/vardnox-runtime-2c6cda5/`：`unittest.log`、`smoke.log`、`verify-browser.py`；旧安装备份为该目录下 `venv-before`，原命令链接目标记录在 `link-before`。备份保留原始虚拟环境路径引用；如需回滚，应先确认服务及所有任务停止，再将旧副本恢复到原虚拟环境位置并检查链接和 CLI。未执行回滚演练。
+测试机隔离源码位于 `<VALIDATION_SOURCE_DIR>`，受限证据目录为 `<RUNTIME_EVIDENCE_DIR>/`：`unittest.log`、`smoke.log`、`verify-browser.py`；旧安装备份为该目录下 `venv-before`，原命令链接目标记录在 `link-before`。备份保留原始虚拟环境路径引用；如需回滚，应先确认服务及所有任务停止，再将旧副本恢复到原虚拟环境位置并检查链接和 CLI。未执行回滚演练。
 
 浏览器复验（运行于仓库之外；脚本读取现有浏览器配置，在隔离临时目录生成随机测试值，不打印值）：
 
 ```sh
 cd /tmp
-~/.local/share/vardnox/venv/bin/python ~/.local/state/vardnox-runtime-2c6cda5/verify-browser.py
+~/.local/share/vardnox/venv/bin/python <RUNTIME_EVIDENCE_DIR>/verify-browser.py
 ```
 
 实际运行输出两项 PASS；检查使用 Linux `/proc` 验证进程环境与命令行，需有同用户进程读取权限。测试脚本不调用收费模型。
@@ -30,7 +30,7 @@ cd /tmp
 
 ### 隔离与执行
 
-- 使用临时 systemd 用户单元 `vardnox-validation-20261226t122312z.service`，执行安装版 `vardnox work --execute`，未使用 `--once`。单元设置 `Type=exec`、`KillMode=control-group`、`TimeoutStopSec=15s`，未设置自动重启；这不是正式服务安装或开机启动验收。
+- 使用临时 systemd 用户单元 `<LIVE_VALIDATION_UNIT>.service`，执行安装版 `vardnox work --execute`，未使用 `--once`。单元设置 `Type=exec`、`KillMode=control-group`、`TimeoutStopSec=15s`，未设置自动重启；这不是正式服务安装或开机启动验收。
 - 独立 Vardnox home、工作目录和 `CODEX_HOME` 均置于权限 `0700` 的证据目录；只采用已有 Kado 提供方配置和浏览器运行时，未复制个人上下文、历史会话或正式任务。浏览器 `--output-dir` 指向本次独立目录，并开启 `--save-session`。
 - 服务内通过登录 shell 读取已有 `KADO_API_KEY`，未将值置于命令行、systemd 属性或配置文件。隔离的 `[browser.env]` 保留 `LD_LIBRARY_PATH` 并显式将 `KADO_API_KEY` 设为空；未修改全局 Codex、正式 Vardnox 或 shell 配置。
 - 仅提交任务 `1`，要求浏览器打开 `https://example.com`，从实际工具结果读取标题，再返回固定标记。共执行 **一次真实 Codex/Kado 任务，未重复提交或重跑**；不据此推断供应商内部请求次数或费用金额。
@@ -58,10 +58,10 @@ cd /tmp
 
 ### 证据位置
 
-测试机受限目录：`~/.local/state/vardnox-service-live-20261226T122312Z/`。
+测试机受限目录：`<LIVE_SERVICE_EVIDENCE_DIR>/`。
 
 - `summary.json`：服务状态、唯一任务、完整性、进程与锁清理、正式数据库校验及脱敏扫描结果。
-- `browser/session-1798287801970/session.md`：实际浏览器工具调用、页面返回与快照。
+- `browser/<BROWSER_SESSION>/session.md`：实际浏览器工具调用、页面返回与快照。
 - `home/tasks/state.sqlite3`：隔离任务数据库；`home/config.toml` 为本次浏览器配置。
 - `codex/config.toml`：仅现有提供方配置，不含密钥；`launch-worker.py` 为服务内启动脚本，不含密钥值。
 
@@ -99,7 +99,7 @@ cd /tmp
 
 ### 同一定义普通单元的完整人工恢复复验
 
-最终人工恢复结论来自补充的普通用户单元 `vardnox-faults-20261226t122931z-persistent.service`。文件以排他创建方式写入 `~/.config/systemd/user/`，不覆盖已有文件，未执行 `enable`，前后 `is-enabled` 均为 `disabled`。
+最终人工恢复结论来自补充的普通用户单元 `<FAULT_VALIDATION_UNIT>.service`。文件以排他创建方式写入 `~/.config/systemd/user/`，不覆盖已有文件，未执行 `enable`，前后 `is-enabled` 均为 `disabled`。
 
 该单元采用同一组生产参数，实际启动间隔 **31.32–31.43 秒**，约 **156.75 秒**后触发启动限流。限流时同样为 5 次实际启动、4 个失败任务、1 个排队任务，`NRestarts=5`，journal 确认启动被拒绝；`Result` 仍为 `exit-code`。
 
@@ -113,7 +113,7 @@ cd /tmp
 
 ### 证据位置
 
-测试机受限目录：`~/.local/state/vardnox-faults-20261226T122931Z/`。
+测试机受限目录：`<FAULT_EVIDENCE_DIR>/`。
 
 - `summary.json`：基线、正式数据库校验、最终单元状态、清理、启动间隔和限流时间。
 - `network/result.json`、`missing/result.json`：真实 Codex 的失败记录及回环请求计数；`provider-requests.jsonl` 仅记录时间和路径，不保存请求正文或凭据。
@@ -140,9 +140,9 @@ cd /tmp
 
 第一条任务在浏览器内正向读回 `cookie=worker_check=yes`、localStorage 值 `yes`，第二条任务读回空 cookie 和 null localStorage。两条任务在数据库中的状态均为 `succeeded`，回复分别为 `OFFLINE_WRITE_OK`、`OFFLINE_READ_OK`。各次进程树记录到 1 个 Node 及 10 个 Chromium 进程；任务结束后记录的 PID 均已不存在，受管任务目录为空，worker 锁和浏览器槽位锁均可重新获取，隔离 home 最终删除。该补验覆盖真实 worker 的队列和运行生命周期；Harness 仍是离线替身，不能证明真实 Codex 的 MCP 环境传递。
 
-补验证据为同目录的 `worker-driver.py`、`worker-stub.py`、`worker-run.log` 和 `worker/{write,read}.json`。这些文件记录合成数据与本地进程观测。首轮探索输出明确记录的一个 `/tmp/.playwright-mcp/` 页面快照，经核对文件类型、所有者和时间后已单独删除；其他文件及目录因归属未确认而保留。
+补验证据为同目录的 `worker-driver.py`、`worker-stub.py`、`worker-run.log` 和 `worker/{write,read}.json`。这些文件记录合成数据与本地进程观测。首轮探索输出明确记录的一个 `<BROWSER_TEMP_DIR>/` 页面快照，经核对文件类型、所有者和时间后已单独删除；其他文件及目录因归属未确认而保留。
 
-测试机受限证据目录 `~/.local/state/vardnox-runtime-2c6cda5/reliability/` 保存 `experiment-v2.py`、`run2.log` 和首轮脚本及日志；复验时从仓库外执行安装版 Python 运行 `experiment-v2.py`。结束后正式 `vardnox.service` 仍为 `inactive` / `not-found`。
+测试机受限证据目录 `<RUNTIME_EVIDENCE_DIR>/reliability/` 保存 `experiment-v2.py`、`run2.log` 和首轮脚本及日志；复验时从仓库外执行安装版 Python 运行 `experiment-v2.py`。结束后正式 `vardnox.service` 仍为 `inactive` / `not-found`。
 
 ## 第 3–6 步的验证边界
 
@@ -164,15 +164,15 @@ cd /tmp
 
 仅使用离线替身，实例失败阈值 3。为在恢复后验证预算边界，将本次日限配置为 4。前两次失败分别由独立 worker 产生，第三次由隔离用户单元产生。第三次失败后约 30.5 秒自动重启，实例暂停，任务 4 和 5 保持排队。执行 `policy resume` 后任务 4 成功，实例失败计数归零，已用额度 4/4，任务 5 仍排队。两次等待中 PID 不变，未重复告警，失败任务未重放。再次执行单次 worker 也未触发第 5 次调用。
 
-SQLite 完整性为 `ok`，受管目录为空，策略事件与 journal 中未见测试敏感标记，临时服务收尾为 `inactive/dead`。测试机证据在 `~/.local/state/vardnox-policy-20261227.MmS9IcJY/` 下，包括 `manifest.json`、`tests.log`、`smoke.log`、`install.log`、`accept.py`、`accept.json` 及 `offline-check/tasks/state.sqlite3`。本次验证没有测试真实供应商的计费或限额。
+SQLite 完整性为 `ok`，受管目录为空，策略事件与 journal 中未见测试敏感标记，临时服务收尾为 `inactive/dead`。测试机证据在 `<POLICY_EVIDENCE_DIR>/` 下，包括 `manifest.json`、`tests.log`、`smoke.log`、`install.log`、`accept.py`、`accept.json` 及 `offline-check/tasks/state.sqlite3`。本次验证没有测试真实供应商的计费或限额。
 
 ## 第 9 步　24 小时离线验收
 
 **状态为 RUNNING，仅确认启动与首条任务。** 北京时间 2026-12-27 05:57:49 至 2026-12-28 05:57:49，UTC 起点为 2026-12-26 21:57:49。使用第 8 步的隔离安装包和新建数据目录，正式实例不参与。测试结束后停止，等待用户决定是否使用真实 Kado，不能自动延长。
 
-- 测试机用户单元 `vardnox-soak-eOhh43Kj.service`，监督进程 20344，worker 20348。禁止自动重启，仅允许 Unix 套接字。worker 的环境变量名只有 `HOME`、`PATH`、`LC_ALL`、`TZ`。绑定绝对路径的本地替身，浏览器关闭，不连接真实供应商。
+- 测试机用户单元 `<SOAK_VALIDATION_UNIT>.service`，监督进程 20344，worker 20348。禁止自动重启，仅允许 Unix 套接字。worker 的环境变量名只有 `HOME`、`PATH`、`LC_ALL`、`TZ`。绑定绝对路径的本地替身，浏览器关闭，不连接真实供应商。
 - 预期 3 条任务。一条即时任务，另有一条间隔 42,300 秒的规则，计划于北京时间 12 月 27 日 17:42:49 和 12 月 28 日 05:27:49 触发。UTC 日限和整个窗口的上限均为 3。首条已成功，初期调用日志与 SQLite 均为 1 次。
 - 约每 15 秒采样。首条成功后的首个稳定样本为 RSS 18,356 KiB、5 个文件描述符、1 个线程、worker 进程树 1 个进程。启动后 home 内普通文件共 41,282 字节。整盘可用空间仅作参考，不能据此认定实例的存储增长。
-- 测试机证据在 `~/.local/state/vardnox-soak-20261227.eOhh43Kj/`。核对 `started.json`、`expected.json`、`samples.jsonl`、`calls.jsonl`、`progress.json`、`summary.json` 和 `home/tasks/state.sqlite3`。在目录内运行 `/usr/bin/python3 verify.py` 只读复核。脚本和服务均不得重新启动。
+- 测试机证据在 `<SOAK_EVIDENCE_DIR>/`。核对 `started.json`、`expected.json`、`samples.jsonl`、`calls.jsonl`、`progress.json`、`summary.json` 和 `home/tasks/state.sqlite3`。在目录内运行 `/usr/bin/python3 verify.py` 只读复核。脚本和服务均不得重新启动。
 - 北京时间 12 月 27 日 06:01:19.923，墙钟已过约 210.36 秒，单调时钟已过 195.2 秒，相差约 15.16 秒。采样显示同一 worker，1 条成功、1 次占额、1 次离线调用。06:01:26 服务仍在运行，重启次数为 0。差异原因未确认。
 - 已安排北京时间 12 月 28 日 06:00 在本机回访一次。届时核实 24 小时单调计时、墙钟、采样缺口、同一 worker、三次调用与任务结果一一对应、UTC 日用量、规则触发偏差、数据库完整性、进程和锁清理。比较稳定样本、峰值及结束前的 RSS、文件描述符、进程与目录大小。真实供应商费用未测。单调计时不足 86,400 秒不能判定通过，不自动补跑。

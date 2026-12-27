@@ -23,10 +23,10 @@
 
 服务器：`vardnox-test`（Ubuntu 24.04 WSL2，`codex-cli 0.180.0`，`@playwright/mcp 0.0.88`，Chromium 1260）。
 
-- 备份：`/home/vardnox/.local/state/vardnox-browser-20261226/backup/{codex.config.before.toml,vardnox.config.before.toml}`。
+- 备份：`<VARDNOX_BROWSER_EVIDENCE_DIR>/backup/{codex.config.before.toml,vardnox.config.before.toml}`。
 - `~/.codex/config.toml`：移除原先原生 `[mcp_servers.playwright]` 与 `[mcp_servers.playwright.env]` 配置，
   保留 Kado 模型提供方设置，使浏览器能力仅由 Vardnox 注入提供。
-- `~/.vardnox/config.toml`：在原有 `timeout_seconds = 600` 与 `[harness]` 基础上增加：
+- `~/.vardnox/config.toml`：在原有 `timeout_seconds = 600` 与 `[harness]` 基础上增加以下配置。实测路径以占位符表示。
 
 ```toml
 [browser]
@@ -35,21 +35,21 @@ headless = true
 max_concurrent_sessions = 1
 navigation_timeout_seconds = 30
 idle_timeout_seconds = 300
-command = "/home/vardnox/.local/share/node/bin/node"
+command = "<NODE_EXECUTABLE>"
 args = [
-  "/home/vardnox/.local/share/playwright-mcp/node_modules/@playwright/mcp/cli.js",
+  "<PLAYWRIGHT_MCP_CLI>",
   "--executable-path",
-  "/home/vardnox/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome",
+  "<CHROMIUM_EXECUTABLE>",
   "--output-dir",
-  "/home/vardnox/.local/state/vardnox-browser-20261226/output",
+  "<VARDNOX_BROWSER_EVIDENCE_DIR>/output",
   "--save-session",
 ]
 
 [browser.env]
-LD_LIBRARY_PATH = "/home/vardnox/playwright-verify/sysroot/usr/lib/x86_64-linux-gnu"
+LD_LIBRARY_PATH = "<BROWSER_LIBRARY_DIR>"
 ```
 
-- 同步源码到 `~/vardnox-src-browser`，通过 `scripts/install.sh` 重新安装到既有 venv。
+- 同步源码到 `<BROWSER_SOURCE_DIR>`，通过 `scripts/install.sh` 重新安装到既有 venv。
 
 ## 3. 验证结果
 
@@ -66,8 +66,8 @@ LD_LIBRARY_PATH = "/home/vardnox/playwright-verify/sysroot/usr/lib/x86_64-linux-
 - `vardnox --home ~/.vardnox check` 输出：
 
 ```text
-codex-cli 0.180.0 at /home/vardnox/.local/bin/codex (local CLI check only)
-browser: Version 0.0.88 at /home/vardnox/.local/share/node/bin/node (local check only)
+codex-cli 0.180.0 at <CODEX_EXECUTABLE> (local CLI check only)
+browser: Version 0.0.88 at <NODE_EXECUTABLE> (local check only)
 ```
 
 - 用实际生成的 `-c` 覆盖项执行 `codex mcp get vardnox_browser --json`，Codex 正确解析出
@@ -79,7 +79,7 @@ browser: Version 0.0.88 at /home/vardnox/.local/share/node/bin/node (local check
 - 任务 4：`打开 https://example.com，报告页面标题，并说明标题来自浏览器工具返回的内容。`
 - 结果：`status = succeeded`，耗时 27 秒（2026-12-26 19:26 左右），回复：
   `页面标题：Example Domain；来源：该标题取自浏览器工具打开 https://example.com 后返回的页面信息中的 “Page Title” 字段。`
-- 证据：`output/session-1798284388296/session.md` 记录 `browser_navigate` 调用
+- 证据：`output/<BROWSER_SESSION>/session.md` 记录 `browser_navigate` 调用
   （`https://example.com`，返回 `Page URL: https://example.com/`、`Page Title: Example Domain`）；
   `output/page-*.yml` 为页面快照。
 - 任务结束后未发现残留 Chromium、Playwright 或 `codex exec` 进程；`runtime/browser/sessions/slot-0.lock`

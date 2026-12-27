@@ -8,7 +8,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from ..home import initialize
+from ..home import ensure_private_home, initialize
 from . import service
 from .browser import load_browser_config
 from .governance import compose, current_timeout, execution_timeout, read_config
@@ -120,6 +120,7 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
         return
     if not (home / "config.toml").is_file():
         parser.error("Run init first")
+    ensure_private_home(home)
     if args.command == "check":
         config = read_config(home)
         load_policy(config)

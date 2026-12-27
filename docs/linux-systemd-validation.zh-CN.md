@@ -22,7 +22,7 @@
 
 ## 环境与命令
 
-测试数据保存在服务器 `/home/vardnox/.local/state/vardnox-systemd-validation-20261226-165036/`。其中 `commands.log` 记录主要命令、输出及退出码，`summary.json` 保存 PID、重启计数和任务状态，`journal.log` 保存日志，`logout-task.json` 保存断线期间任务结果。SQLite 位于 `home/tasks/state.sqlite3`。
+测试数据保存在服务器 `<SYSTEMD_EVIDENCE_DIR>/`。其中 `commands.log` 记录主要命令、输出及退出码，`summary.json` 保存 PID、重启计数和任务状态，`journal.log` 保存日志，`logout-task.json` 保存断线期间任务结果。SQLite 位于 `home/tasks/state.sqlite3`。
 
 核心命令使用绝对 CLI 路径，并以 `--home <隔离目录>/home` 指定测试数据。
 

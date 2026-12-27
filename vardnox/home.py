@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import stat
 from pathlib import Path
 
 DEFAULT_HARNESS = "codex"
@@ -47,6 +48,19 @@ def _default_config(executable: str) -> str:
     )
 
 
+def ensure_private_home(home: Path) -> None:
+    """Protect the data tree before using its configuration or stored tasks."""
+    directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid():
+            raise PermissionError("Vardnox data directory must be owned by the current user")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(directory, 0o700)
+    finally:
+        os.close(directory)
+
+
 def initialize(home: Path, *, harness_executable: str | None = None) -> dict:
     config_path = home / "config.toml"
     executable = DEFAULT_HARNESS
@@ -61,6 +75,7 @@ def initialize(home: Path, *, harness_executable: str | None = None) -> dict:
             executable = os.path.abspath(detected)
 
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_home(home)
     for name in ("constitution/domains", "identity", "memory", "goals", "tasks",
                  "workspaces", "skills", "runtime"):
         (home / name).mkdir(parents=True, exist_ok=True)

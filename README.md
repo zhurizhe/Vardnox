@@ -51,10 +51,11 @@ it checks for `codex` on PATH: if found, that absolute path is recorded in
 `config.toml`; if not, the config keeps `executable = "codex"` and `init`
 prints offline guidance. Use `vardnox init --harness-executable /path/to/codex`
 to choose another local executable on first setup. Re-running `init` preserves
-existing files, including `config.toml`. Preview prints personal context to
-your terminal. Enqueue stores a task locally. `status` lists active tasks and
-the latest 30 entries. Use `status ID` to inspect a task or result, or
-`cancel ID` to cancel a queued task.
+existing files, including `config.toml`. The data directory must be owned by the
+current user. Vardnox sets it to owner-only mode (`0700`) before using it.
+Preview prints personal context to your terminal. Enqueue stores a task
+locally. `status` lists active tasks and the latest 30 entries. Use `status ID`
+to inspect a task or result, or `cancel ID` to cancel a queued task.
 
 For a failed task, run `python3 -m vardnox status ID`. The `error` field
 describes the failure, `error_code` gives its category and `hint` suggests
