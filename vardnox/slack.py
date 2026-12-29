@@ -383,7 +383,10 @@ _APPROVAL_COMMAND = re.compile(r"^\s*(允许|拒绝)\s*#([0-9]{1,18})\s*$")
 # negated instruction ("不要联网") is never a request; "比较好" is an adverb,
 # not a comparison; and a bare follow-up like "刚才第二个网站叫什么？" stays chat.
 _QUOTED = re.compile(r"[‘’“”\"'「」『』][^‘’“”\"'「」『』]{0,120}[‘’“”\"'「」『』]")
-_NEGATED_WEB = re.compile(r"(不要|别|不用|不需要|无需|禁止|不准|不能|勿)(联网|上网|搜索|查找|查证|检索)")
+_NEGATED_WEB = re.compile(
+    r"(不要|别|不用|不需要|无需|禁止|不准|不能|勿)\s*"
+    r"(联网|上网|搜索|搜一下|搜一搜|查一下|查证|查找|检索|对比|比较|"
+    r"访问|打开|浏览|查看|点开|点击)(网页|网站|页面|站点|网址|链接)?")
 _STRONG_WEB = re.compile(r"(搜索|搜一下|搜一搜|查一下|查证|联网|上网|查找|检索|对比)")
 _COMPARE_WEB = re.compile(r"比较(?=[\sA-Za-z0-9，。？！、:：;；‘’“”\"'（(]|一下|下|这|那|其|两个|两种|各)")
 _ACTION_WEB = re.compile(r"(只看|查看|打开|访问|浏览|排序|筛选|翻页|刷新|最新一条|按时间)")
@@ -392,8 +395,10 @@ _SITE_NOUN = re.compile(r"(网站|网页|页面|站点|网址|链接)")
 
 def _web_intent(text: str) -> bool:
     cleaned = _QUOTED.sub(" ", text or "")
-    if _NEGATED_WEB.search(cleaned):
-        return False
+    # Remove explicit negated web instructions before looking for an intent;
+    # "请原样回复…不要访问网页" must stay ordinary chat, while a later real
+    # action ("不要比较，只看第二个网站") can still trigger web access.
+    cleaned = _NEGATED_WEB.sub(" ", cleaned)
     if _STRONG_WEB.search(cleaned) or _COMPARE_WEB.search(cleaned):
         return True
     return bool(_ACTION_WEB.search(cleaned) and _SITE_NOUN.search(cleaned))

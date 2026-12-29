@@ -137,6 +137,8 @@ class PublicWeb(WebFixture):
 
     def test_r5_02_private(self):
         for text in ("今天心情比较好", "不要联网，只根据我提供的材料回答", "把‘请搜索’翻译成英文",
+                     "请原样回复 VARDNOX_CHAT_OK，不要访问网页。", "别打开网页，直接回答",
+                     "不需要搜索，按我给的资料回答", "不要浏览网站，只总结我贴的内容",
                      "https://x.example/", "<https://x.example/|链接>", "刚才第二个网站叫什么？"):
             with self.subTest(text=text):
                 f = Instance(self, "AB", web=True, options={
