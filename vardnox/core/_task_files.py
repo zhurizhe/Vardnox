@@ -204,7 +204,9 @@ def _remove(root: int, name: str, lock_fd: int, *, reap_reader: bool = False) ->
             _reap_reader(directory)
         # A private Codex home contains caches with CLI-defined names. Never
         # recurse into a replacement, an unregistered directory or a symlink.
-        if profile is not None and shutil.rmtree.avoids_symlink_attacks:
+        # Python 3.13 removed the ``shutil.rmtree.avoids_symlink_attacks``
+        # platform flag; on POSIX rmtree uses fd-based traversal unconditionally.
+        if profile is not None and getattr(shutil.rmtree, "avoids_symlink_attacks", os.name == "posix"):
             try:
                 entry = os.stat("profile", dir_fd=directory, follow_symlinks=False)
                 if (stat.S_ISDIR(entry.st_mode) and _identity(entry) == profile

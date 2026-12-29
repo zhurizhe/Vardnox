@@ -58,15 +58,15 @@ class Site:
                 self.url = Y
             return self.tabs
         elif name == "browser_click":
-            if args["ref"] == "e1":
+            if args["target"] == "e1":
                 self.url = Y
                 self.values.setdefault(Y, secrets.token_hex(5))
-            elif args["ref"] == "e3":
+            elif args["target"] == "e3":
                 self.sorted = True
                 self.latest.setdefault(self.url, secrets.token_hex(5))
-            elif args["ref"] == "e4":
+            elif args["target"] == "e4":
                 self.filtered = True
-            elif args["ref"] == "e5" and self.filtered:
+            elif args["target"] == "e5" and self.filtered:
                 self.second_page = True
         elif name == "browser_press_key" and args["key"] == "PageDown":
             self.position += 1
@@ -113,6 +113,9 @@ class WebFixture(unittest.TestCase):
     def setUp(self):
         self.dns = self.enterContext(patch("socket.getaddrinfo", return_value=[
             (2, 1, 6, "", ("8.8.8.8", 443))]))
+        self.enterContext(patch.object(web_reader, "_SETTLE_POLL_SECONDS", 0.0))
+        self.enterContext(patch.object(web_reader, "_SETTLE_NAV_MIN_SECONDS", 0.0))
+        self.enterContext(patch.object(web_reader, "_SETTLE_ACTION_MIN_SECONDS", 0.0))
 
     def session(self, site, binding=None, **limits):
         config = BrowserConfig(enabled=True, mode="public_web", command="/usr/bin/false",
@@ -334,7 +337,7 @@ class Interaction(WebFixture):
         self.assertIn(site.values[site.detail], detail["content"])
         other = page(s, hits[0]["url"])
         self.assertIn(site.values[X], other["content"])
-        self.assertEqual([a["ref"] for t, a in site.calls if t == "browser_click"], ["e4", "e5"])
+        self.assertEqual([a["target"] for t, a in site.calls if t == "browser_click"], ["e4", "e5"])
         self.assertEqual([r["url"] for r in s.sources], [Y, site.detail, X])
         self.assertEqual(site.count("type") + site.count("press_key"), 0)
 
@@ -734,3 +737,93 @@ class Joint(WebFixture):
                     if approve:
                         self.assertIn(f.site.values[Y], final[0]["text"])
 
+
+
+class RealMcpShape(WebFixture):
+    """Protocol shapes observed from Playwright MCP 0.0.88 on Linux."""
+
+    def test_r5_05_settles_partial_snapshot_from_real_mcp(self):
+        class Site:
+            def __init__(self):
+                self.snapshots = 0
+
+            def call(self, name, args, **kwargs):
+                if name == "browser_navigate":
+                    return ("### Page\n- Page URL: https://s.example/search\n- Page Title: Search\n"
+                            "### Snapshot r1\n- [Snapshot](../../tmp/page-1.yml)")
+                if name == "browser_snapshot":
+                    self.snapshots += 1
+                    if self.snapshots <= 2:
+                        body = ('- paragraph: 搜索页头部\n'
+                                '- link "备案" [ref=f1] [cursor=pointer]:\n'
+                                '  - /url: https://beian.example/\n')
+                    else:
+                        body = ('- paragraph: 搜索结果页\n'
+                                '- link "Alpha" [ref=e1] [cursor=pointer]:\n'
+                                '  - /url: https://alpha.example/news\n'
+                                '- link "Beta" [ref=e2] [cursor=pointer]:\n'
+                                '  - /url: https://beta.example/list\n')
+                    return ("### Page\n- Page URL: https://s.example/search\n- Page Title: Search\n"
+                            f"### Snapshot r2\n```yaml\n{body}```")
+                raise AssertionError(name)
+
+        site = Site()
+        config = BrowserConfig(enabled=True, mode="public_web", command="/usr/bin/false",
+                               search_url="https://s.example/?q={query}")
+        session = WebSession({}, config, 30)
+        self.addCleanup(session.close)
+        session._call = site.call
+        with patch.object(web_reader, "_SETTLE_POLL_SECONDS", 0.01), \
+                patch.object(web_reader, "_SETTLE_NAV_MIN_SECONDS", 0.05):
+            reply = session.dispatch({"op": "search_web", "arguments": {"query": "alpha beta"}})
+        self.assertTrue(reply["ok"])
+        self.assertEqual([r["url"] for r in reply["results"]],
+                         ["https://alpha.example/news", "https://beta.example/list"])
+        self.assertGreaterEqual(site.snapshots, 4)
+
+    def test_r6_04_actions_use_real_mcp_target_and_tab_format(self):
+        class Site:
+            def __init__(self):
+                self.calls = []
+                self.url = "https://s.example/search"
+
+            def call(self, name, args, **kwargs):
+                self.calls.append((name, dict(args)))
+                if name == "browser_navigate":
+                    self.url = args["url"]
+                    return ("### Page\n- Page URL: " + self.url + "\n- Page Title: Search\n"
+                            "### Snapshot r1\n- [Snapshot](../../tmp/page-1.yml)")
+                if name == "browser_tabs":
+                    if args.get("action") == "list":
+                        return "- 0: (current) [Search](https://s.example/search)\n"
+                if name == "browser_snapshot":
+                    body = ('- paragraph: Search page\n'
+                            '- link "Detail" [ref=e1] [cursor=pointer]:\n'
+                            '  - /url: https://s.example/detail\n'
+                            '- textbox "站内搜索" [ref=e2]\n')
+                    return ("### Page\n- Page URL: https://s.example/search\n- Page Title: Search\n"
+                            f"### Snapshot r2\n```yaml\n{body}```")
+                if name in ("browser_click", "browser_type", "browser_press_key"):
+                    return "ok"
+                raise AssertionError(name)
+
+        site = Site()
+        config = BrowserConfig(enabled=True, mode="public_web", command="/usr/bin/false",
+                               search_url="https://s.example/?q={query}")
+        session = WebSession({}, config, 30)
+        self.addCleanup(session.close)
+        session._call = site.call
+        opened = session.dispatch({"op": "open_page", "arguments": {"url": "https://s.example/search"}})
+        self.assertTrue(opened["ok"])
+        clicked = session.dispatch({"op": "web_action",
+                                    "arguments": {"action": "click", "ref": "e1"}})
+        self.assertTrue(clicked["ok"])
+        typed = session.dispatch({"op": "web_action",
+                                  "arguments": {"action": "type", "ref": "e2", "text": "公开词"}})
+        self.assertTrue(typed["ok"])
+        click = next(args for name, args in site.calls if name == "browser_click")
+        self.assertEqual(click.get("target"), "e1")
+        self.assertNotIn("ref", click)
+        typed_args = next(args for name, args in site.calls if name == "browser_type")
+        self.assertEqual(typed_args.get("target"), "e2")
+        self.assertNotIn("ref", typed_args)

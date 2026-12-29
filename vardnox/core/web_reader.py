@@ -67,6 +67,11 @@ _LINK_RE = re.compile(
 _CONTROL_RE = re.compile(
     r'-\s+(button|textbox|searchbox)\s+"([^"]*)"[^\n]*\[ref=([^\]]+)\]')
 _PRIVATE_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".home", ".lan")
+# Snapshot settle heuristic for real Playwright MCP (late client-side rendering).
+_SETTLE_POLL_SECONDS = 0.15
+_SETTLE_NAV_MIN_SECONDS = 1.5
+_SETTLE_ACTION_MIN_SECONDS = 1.0
+_SETTLE_STABLE_POLLS = 2
 
 
 def _failure_text(code: str) -> str:
@@ -427,6 +432,39 @@ class WebSession:
         snapshot = match.group(1) if match else ""
         return text, snapshot, title or "", final_url
 
+    def _settle_snapshot(self, state, deadline: float, *, settle: bool, min_seconds: float = 0.0):
+        """Wait for late-rendered page content and loading placeholders.
+
+        Playwright MCP returns a snapshot file reference from navigate/action
+        calls; the first inline snapshot may be captured before client-side
+        rendering finishes (search result lists, async widgets). When
+        ``settle`` is set, keep polling until the snapshot stays identical for
+        several consecutive polls and a minimum interval has passed.
+        Loading placeholders always keep polling until the deadline.
+        """
+        text, snapshot, title, final_url = state
+        content = _clean_snapshot(snapshot)
+        started = time.monotonic()
+        stable = 0
+        last = snapshot
+        while time.monotonic() < deadline:
+            placeholder = not content or _is_loading_placeholder(content)
+            if not placeholder:
+                if not settle:
+                    break
+                if (stable >= _SETTLE_STABLE_POLLS
+                        and time.monotonic() - started >= min_seconds):
+                    break
+            time.sleep(_SETTLE_POLL_SECONDS)
+            text, snapshot, title, final_url = self._raw_snapshot()
+            content = _clean_snapshot(snapshot)
+            if snapshot == last:
+                stable += 1
+            else:
+                stable = 0
+                last = snapshot
+        return text, snapshot, title, final_url, content
+
     def _navigate(self, url: str) -> dict:
         text = self._call("browser_navigate", {"url": url})
         title, raw_url, status = _page_meta(text)
@@ -443,14 +481,18 @@ class WebSession:
                 raise ReaderUnavailable("not_found")
             raise ReaderUnavailable("navigation_error")
         match = base._SNAPSHOT_RE.search(text)
-        snapshot = match.group(1) if match else ""
-        content = _clean_snapshot(snapshot)
+        inline = match.group(1) if match else None
+        if inline is not None:
+            snapshot = inline
+        else:
+            # Real Playwright MCP only returns a snapshot file reference from
+            # browser_navigate; fetch the inline snapshot explicitly.
+            text, snapshot, title, final_url = self._raw_snapshot()
         # Wait briefly for late-rendered content (never accept a loading placeholder).
         dynamic_until = min(self.deadline, time.monotonic() + 5.0)
-        while time.monotonic() < dynamic_until and (not content or _is_loading_placeholder(content)):
-            time.sleep(0.25)
-            text, snapshot, title, final_url = self._raw_snapshot()
-            content = _clean_snapshot(snapshot)
+        text, snapshot, title, final_url, content = self._settle_snapshot(
+            (text, snapshot, title, final_url), dynamic_until, settle=inline is None,
+            min_seconds=_SETTLE_NAV_MIN_SECONDS)
         if _is_login_wall(title, content):
             raise ReaderUnavailable("login_required")
         if not content or _is_loading_placeholder(content):
@@ -671,7 +713,7 @@ class WebSession:
                 # Refuse the click itself when its target would exceed a budget.
                 if not self._target_allowed(target):
                     return {"ok": False, "error": "limit_reached"}
-            arguments = {"element": item.get("label") or ref, "ref": ref}
+            arguments = {"element": item.get("label") or ref, "target": ref}
             tool = "browser_click"
         elif action == "scroll":
             tool, arguments = "browser_press_key", {"key": "PageDown"}
@@ -688,7 +730,7 @@ class WebSession:
                 return {"ok": False, "error": "invalid_page"}
             if any(word in text.lower() for word in _WRITE_WORDS):
                 return {"ok": False, "error": "action_not_allowed"}
-            tool, arguments = "browser_type", {"element": item.get("label") or ref, "ref": ref, "text": text}
+            tool, arguments = "browser_type", {"element": item.get("label") or ref, "target": ref, "text": text}
         elif action == "submit":
             if self._typed_ref is None:
                 return {"ok": False, "error": "action_not_allowed"}
@@ -784,16 +826,11 @@ class WebSession:
 
     def _navigate_current(self) -> dict:
         """Snapshot the page after an action and validate it is still public."""
-        try:
-            text, snapshot, title, final_url = self._raw_snapshot()
-        except ReaderUnavailable:
-            raise
-        content = _clean_snapshot(snapshot)
+        text, snapshot, title, final_url = self._raw_snapshot()
         dynamic_until = min(self.deadline, time.monotonic() + 2.0)
-        while time.monotonic() < dynamic_until and (not content or _is_loading_placeholder(content)):
-            time.sleep(0.25)
-            text, snapshot, title, final_url = self._raw_snapshot()
-            content = _clean_snapshot(snapshot)
+        text, snapshot, title, final_url, content = self._settle_snapshot(
+            (text, snapshot, title, final_url), dynamic_until, settle=True,
+            min_seconds=_SETTLE_ACTION_MIN_SECONDS)
         if _is_login_wall(title, content):
             raise ReaderUnavailable("login_required")
         if not content:

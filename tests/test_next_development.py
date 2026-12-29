@@ -989,7 +989,7 @@ for line in sys.stdin:
             url = state["url"] or "https://search.example/"
             respond(msg["id"], page_result(url))
         elif name == "browser_click":
-            ref = a.get("ref"); log({{"tool": "click", "ref": ref, "url": state["url"]}})
+            ref = a.get("target"); log({{"tool": "click", "ref": ref, "url": state["url"]}})
             if ref == "e4":
                 state["beta_sorted"] = True
             if ref == "e6":
@@ -1000,7 +1000,7 @@ for line in sys.stdin:
                 state["popup"] = True
             respond(msg["id"], {{"content": [{{"type": "text", "text": "clicked"}}], "isError": False}})
         elif name == "browser_type":
-            log({{"tool": "type", "ref": a.get("ref"), "text": a.get("text")}})
+            log({{"tool": "type", "ref": a.get("target"), "text": a.get("text")}})
             state["typed"] = a.get("text")
             respond(msg["id"], {{"content": [{{"type": "text", "text": "typed"}}], "isError": False}})
         elif name == "browser_press_key":
@@ -1175,6 +1175,8 @@ class PublicWebTests(SlackModelsBase):
         self.patch_resolver = patch("vardnox.core.web_reader._resolve_public", return_value=None)
         self.patch_resolver.start()
         self.addCleanup(self.patch_resolver.stop)
+        for name in ("_SETTLE_POLL_SECONDS", "_SETTLE_NAV_MIN_SECONDS", "_SETTLE_ACTION_MIN_SECONDS"):
+            self.enterContext(patch(f"vardnox.core.web_reader.{name}", 0.0))
         self.write_web_config()
 
     def write_web_config(self, *, max_pages=10, max_sites=6, max_actions=20,
