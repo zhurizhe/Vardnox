@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | R5-10 真实 Linux 浏览器出口隔离 | **PASS（20/20）** | 真实 Chromium + Playwright MCP 0.0.88 + `public_web` 读取器，独立低权限用户、专用 HOME、nftables 与可审计 CONNECT 代理 |
 | R5-15 真实公开站点比较 | **PASS（直接 Harness 链路，非 Slack）** | 真实 Kado + 真实 Codex CLI + 真实 Chromium + 公开代理，比较菜鸟教程与 W3Schools 的 Python 教程首页；4 个来源，独立 curl 核对一致 |
-| J-07 真实 Slack + 模型 + 公网联合验收 | 待执行 | 候选 Slack 实例、代理、bridge、worker 与隔离规则已就绪并通过预检；等待授权用户在 Slack 私信发送验收消息 |
+| J-07 真实 Slack + 模型 + 公网联合验收 | 部分通过，待复验普通聊天 | 真实 Slack 首问、同线程追问、拒绝用例通过（3 次占额）；普通聊天因“不要访问网页”被误判为联网任务失败（`browser_no_read`），已在 `1e2126f` 修复并部署，待授权用户重发该消息复验 |
 
 本轮只证明隔离设施、受限读取器与真实浏览器在合成站点和公开站点上的行为；R5-15 走的是直接 Harness 调用（未经过 Slack 入口、任务队列与策略账本），不能替代 J-07 的真实 Slack 联调。
 
@@ -70,3 +70,16 @@
   3. 普通聊天：“请原样回复 VARDNOX_CHAT_OK，不要访问网页。”
   4. 拒绝用例（0 占额）：“浏览 http://example.com/ 请摘要。”
 - 说明：原句“只看第二个网站，按时间排序后最新一条是什么？”依赖可控站点上的排序控件与带日期列表，已在离线 J-01–J-06 用合成站点验证；真实公网选用的教程页无日期列表，因此实联追问改为针对第二个网站的等价事实追问。
+
+## 7. J-07 真实 Slack 私信验收（进行中）
+
+授权用户 `U0CRRSG0080` 在私信频道 `D0D1B7XHS0Y` 实际发送，机器人通过 Slack API `conversations.replies` 读取原线程核对时间戳与正文。候选实例：`~/.local/state/vardnox-accept-20261229/home`，真实 Kado，`public_web`，`used` 在首轮后为 3/10，失败计数 0（Task #4 成功重置）。
+
+| 用例 | 任务 | 结果 | 关键证据 |
+| --- | --- | --- | --- |
+| 首问（无 URL 比较） | #1 | **PASS** | 用户消息 `1798533167.570989`；2.2 秒后 `Task #1 · queued`；62.56 秒后 `Task #1 · succeeded` 原线程回复。读取来源 2 个：`runoob.com/python/python-tutorial.html`（读取 08:33:10Z，标题「Python 基础教程 \| 菜鸟教程」）、`w3schools.com/python/`（08:33:46Z，标题「Python Tutorial」）；回答菜鸟首节「Python 简介」、W3Schools 首节「Python Intro」，与独立 curl 核对一致。1 次尝试（kado）1 次占额，`delivery = sent` |
+| 同线程追问 | #4 | **PASS** | 用户在同一线程消息 `1798533238.129379`：“只看第二个网站，它页面里列出的第一个教程小节是什么？”；`Task #4 · queued`；40.45 秒后 `Task #4 · succeeded`，原线程回复“第二个网站是 W3Schools……第一个小节是 Python Intro”，来源 `w3schools.com/python/`（读取 08:34:23Z）。1 次尝试 1 次占额，`delivery = sent` |
+| 拒绝用例 | #3 | **PASS** | 用户消息“浏览 <http://example.com/\|example.com> 请摘要。”；`Task #3 · cancelled` 原线程回固定提示“浏览请求无效：请提供单个、无查询参数和片段的 HTTPS 页面地址。”；`browser_outcome = denied`、`browser_reason = invalid_url`，0 次尝试、0 占额 |
+| 普通聊天 | #2 | **FAIL → 已修复待复验** | 用户消息“请原样回复 VARDNOX_CHAT_OK，不要访问网页。”被入口误判为联网任务（`web_query` 记录了该句），模型未调用网页工具，任务以 `browser_no_read` 失败，原线程只收到 `Task #2 · failed`，1 次占额。根因：`_web_intent` 的否定词正则只覆盖“联网/上网/搜索…”未覆盖“访问/打开/浏览 + 网页/网站”。修复：`1e2126f` 先移除否定式网页指令再判断剩余意图，并加入 4 条离线回归；候选实例已重装并重启 bridge/worker，待授权用户重发该消息复验 |
+
+说明：原句“只看第二个网站，按时间排序后最新一条是什么？”依赖可控站点的排序控件与带日期列表，已在离线 J-01–J-06 用合成站点验证；真实公网教程页无日期列表，实联追问改为针对第二个网站的等价事实追问。真实供应商、真实公网站点、真实 Slack 线程已联调；收费审批与 429 切换分支仍为离线/模拟端点结果，未调用真实收费接口。
