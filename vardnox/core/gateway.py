@@ -13,6 +13,7 @@ from . import service
 from .browser import load_browser_config
 from .governance import compose, current_timeout, execution_timeout, read_config
 from .schedule import initial_due, normalize_cron, validate_every
+from .models import ModelConfigError, check_models, load_models_config
 from .policy import load_policy
 from .scheduler import report_events, work
 from .state import State
@@ -75,6 +76,11 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     queue.add_argument("--delay", type=int, default=0, help="seconds before eligible")
     commands.add_parser("status").add_argument("id", type=int, nargs="?")
     commands.add_parser("cancel").add_argument("id", type=int)
+    slack = commands.add_parser("slack", help="manage the optional Slack DM bridge")
+    slack_actions = slack.add_subparsers(dest="slack_command", required=True)
+    slack_actions.add_parser("check", help="check Slack credentials online without sending messages")
+    slack_actions.add_parser("serve", help="receive Slack DMs and return results in the foreground")
+    slack_actions.add_parser("status", help="show local Slack delivery status without connecting")
     schedules = commands.add_parser("schedule", help="manage recurring tasks")
     schedule_actions = schedules.add_subparsers(dest="schedule_command", required=True)
     schedule_add = schedule_actions.add_parser("add", help="add a recurring task")
@@ -96,6 +102,17 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     policy_events.add_argument("--after", type=int, default=0)
     policy_events.add_argument("--limit", type=int, default=100)
     policy_actions.add_parser("resume", help="explicitly reset instance failures and a corrected clock gate")
+    models = commands.add_parser("models", help="inspect ordered model candidates and cooldowns")
+    model_actions = models.add_subparsers(dest="models_command", required=True)
+    model_actions.add_parser("check", help="validate [models] references and credentials without calling")
+    model_reset = model_actions.add_parser("reset", help="clear a candidate pool cooldown (or all)")
+    model_reset.add_argument("alias", nargs="?")
+    approvals = commands.add_parser("approval", help="inspect and decide local paid-fallback approvals")
+    approval_actions = approvals.add_subparsers(dest="approval_command", required=True)
+    approval_actions.add_parser("list", help="list pending and recent approvals")
+    for action, help_text in (("approve", "approve a local task's paid fallback"),
+                              ("reject", "reject a local task's paid fallback")):
+        approval_actions.add_parser(action, help=help_text).add_argument("task_id", type=int)
     services = commands.add_parser("service", help="manage the systemd user service")
     service_actions = services.add_subparsers(dest="service_command", required=True)
     service_actions.add_parser("install", help="install and start the user service")
@@ -106,6 +123,9 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
                         help="allow real harness calls, which can consume quota")
     worker.add_argument("--once", action="store_true", help="process at most one due task")
     args = parser.parse_args(argv)
+    # These credentials belong only to the standalone bridge, never child processes.
+    app_token = os.environ.pop("VARDNOX_SLACK_APP_TOKEN", "")
+    bot_token = os.environ.pop("VARDNOX_SLACK_BOT_TOKEN", "")
     # The user unit outlives a moved or deleted Vardnox data directory.
     if args.command == "service" and args.service_command == "status":
         print("\n".join(service.status()))
@@ -121,9 +141,16 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     if not (home / "config.toml").is_file():
         parser.error("Run init first")
     ensure_private_home(home)
+    if args.command == "slack":
+        from ..slack import run
+        run(home, args.slack_command, app_token, bot_token)
+        return
     if args.command == "check":
+        from ..slack import load_slack_config
         config = read_config(home)
+        load_slack_config(config)
         load_policy(config)
+        load_models_config(config)
         print(load_harness(config).check())
         return
     if args.command == "preview":
@@ -143,7 +170,8 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
         print("For startup without an active login session: loginctl enable-linger $USER")
         return
 
-    state = State(home)
+    # `status` is a read-only view: opening an existing home must not upgrade it.
+    state = State(home, migrate=args.command != "status")
     with closing(state.db):
         if args.command == "policy":
             if args.policy_command == "events":
@@ -184,5 +212,49 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
                 report_events(state, cursor)
             elif args.schedule_command == "remove":
                 state.remove_schedule(args.id)
+        elif args.command == "models":
+            if args.models_command == "check":
+                config = read_config(home)
+                print(json.dumps(check_models(load_models_config(config)), ensure_ascii=False, indent=2))
+            else:
+                config = read_config(home)
+                catalog = load_models_config(config)
+                with state.write_transaction():
+                    if args.alias is None:
+                        state.policy.db.execute("DELETE FROM model_cooldowns")
+                        cleared = [c.alias for c in catalog.candidates]
+                    else:
+                        candidate = catalog.by_alias(args.alias)
+                        if candidate is None:
+                            parser.error("Unknown candidate alias")
+                        state.policy.clear_cooldown(candidate.pool_key)
+                        cleared = [candidate.alias]
+                print(json.dumps({"cleared": cleared}, ensure_ascii=False, indent=2))
+        elif args.command == "approval":
+            if args.approval_command == "list":
+                rows = state.db.execute("""SELECT id,task_id,channel,candidate_alias,candidate_model,
+                    reason,fee_info,status,created_at,expires_at,decided_at,consumed_at
+                    FROM approvals ORDER BY id DESC LIMIT 50""")
+                print(json.dumps([dict(row) for row in rows], ensure_ascii=False, indent=2))
+            else:
+                approval = state.approval_for_task(args.task_id, statuses=("pending",))
+                if approval is None:
+                    raise ValueError("No pending approval for this task")
+                if approval["channel"] != "local":
+                    raise ValueError("Slack tasks must be approved in the matching Slack DM thread")
+                now = time.time()
+                if args.approval_command == "reject":
+                    state.decide_approval(approval["id"], "denied", now)
+                elif now >= approval["expires_at"]:
+                    with state.write_transaction():
+                        state.db.execute("UPDATE approvals SET status='expired', decided_at=? WHERE id=?",
+                                         (now, approval["id"]))
+                        state.finish(args.task_id, "cancelled", error="Paid approval expired.",
+                                     error_code="approval_expired")
+                else:
+                    state.decide_approval(approval["id"], "approved", now)
+                row = state.db.execute("SELECT status FROM approvals WHERE id=?",
+                                       (approval["id"],)).fetchone()
+                print(json.dumps({"task_id": args.task_id, "approval": row["status"]}))
         elif args.command == "work":
             work(home, state, load_harness, once=args.once)

@@ -38,13 +38,22 @@ def _default_config(executable: str) -> str:
         f"executable = {quoted}\n\n"
         "[browser]\n"
         "enabled = false\n"
+        '# mode = "slack_dm"  # required with [slack].enabled; restricted single-page reader\n'
+        '# allowed_origins = ["https://example.com"]\n'
         "headless = true\n"
         "max_concurrent_sessions = 1\n"
         "navigation_timeout_seconds = 30\n"
         "idle_timeout_seconds = 300\n\n"
         "[policy]\n"
         "failure_threshold = 3\n"
-        "daily_call_limit = 10\n"
+        "daily_call_limit = 10\n\n"
+        "[slack]\n"
+        "enabled = false\n"
+        '# app_id = "A..."\n'
+        '# team_id = "T..."\n'
+        '# user_id = "U..."\n'
+        '# channel_ids = ["C..."]\n'
+        '# channel_results = false\n'
     )
 
 

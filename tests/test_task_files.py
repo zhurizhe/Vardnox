@@ -76,6 +76,68 @@ class TaskFileTests(unittest.TestCase):
         recover_task_files(self.home, self.lock.fileno())
         self.assertFalse(directory.exists())
 
+    def test_reader_socket_is_cleaned_on_exit_and_crash_recovery(self):
+        with task_directory(self.home, self.lock.fileno()) as directory:
+            (directory / "reader.sock").write_text("socket placeholder")
+            (directory / "reply.txt").write_text("reply")
+        self.assertFalse(directory.exists())
+        stale = self.root / ("run-" + "f" * 32)
+        stale.mkdir(mode=0o700)
+        info = stale.stat()
+        lock_info = os.fstat(self.lock.fileno())
+        (stale / ".vardnox-owner.json").write_text(json.dumps({
+            "lock": [lock_info.st_dev, lock_info.st_ino],
+            "directory": [info.st_dev, info.st_ino]}))
+        (stale / "reader.sock").write_text("leftover from a killed worker")
+        recover_task_files(self.home, self.lock.fileno())
+        self.assertFalse(stale.exists())
+
+    def test_recovery_removes_registered_reader_short_link(self):
+        recover_task_files(self.home, self.lock.fileno())
+        name = "run-" + "7" * 32
+        stale = self.root / name
+        stale.mkdir(mode=0o700)
+        info = stale.stat()
+        lock_info = os.fstat(self.lock.fileno())
+        (stale / ".vardnox-owner.json").write_text(json.dumps({
+            "lock": [lock_info.st_dev, lock_info.st_ino],
+            "directory": [info.st_dev, info.st_ino]}))
+        (stale / "reader.sock").write_text("socket placeholder")
+        link = Path(tempfile.gettempdir()) / f"vnxr-test{os.getpid()}"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        os.symlink(str(stale), link)
+        (stale / "reader-link.txt").write_text(str(link))
+        recover_task_files(self.home, self.lock.fileno())
+        self.assertFalse(stale.exists())
+        self.assertFalse(link.is_symlink())
+
+    def test_recovery_never_removes_foreign_short_link(self):
+        recover_task_files(self.home, self.lock.fileno())
+        outside = self.home / "outside"
+        outside.mkdir()
+        target = outside / "keep"
+        target.write_text("unrelated data")
+        name = "run-" + "8" * 32
+        stale = self.root / name
+        stale.mkdir(mode=0o700)
+        info = stale.stat()
+        lock_info = os.fstat(self.lock.fileno())
+        (stale / ".vardnox-owner.json").write_text(json.dumps({
+            "lock": [lock_info.st_dev, lock_info.st_ino],
+            "directory": [info.st_dev, info.st_ino]}))
+        link = Path(tempfile.gettempdir()) / f"vnxr-foreign{os.getpid()}"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        os.symlink(str(outside), link)
+        (stale / "reader-link.txt").write_text(str(link))
+        try:
+            recover_task_files(self.home, self.lock.fileno())
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(), "unrelated data")
+        finally:
+            link.unlink()
+
     def test_recovery_does_not_block_on_fifo_marker(self):
         recover_task_files(self.home, self.lock.fileno())
         directory = self.root / ("run-" + "e" * 32)
@@ -93,6 +155,22 @@ class TaskFileTests(unittest.TestCase):
         self.assertFalse((directory / "browser-env.json").exists())
         self.assertEqual((directory / "notes.txt").read_text(), "user data")
         self.assertTrue((directory / ".vardnox-owner.json").is_file())
+
+    def test_isolated_profile_recovery_and_replacement(self):
+        outside = self.home / "keep"
+        outside.write_text("unrelated")
+        with patch("vardnox.core._task_files._remove"):
+            with task_directory(self.home, self.lock.fileno(), isolated=True) as run:
+                (run / "profile/cache").mkdir()
+                (run / "profile/cache/file").symlink_to(outside)
+        recover_task_files(self.home, self.lock.fileno())
+        self.assertFalse(run.exists())
+        self.assertEqual(outside.read_text(), "unrelated")
+        with task_directory(self.home, self.lock.fileno(), isolated=True) as run:
+            (run / "profile").rename(run / "original")
+            (run / "profile").mkdir(mode=0o700)
+            (run / "profile/keep").write_text("other directory")
+        self.assertTrue((run / "profile/keep").exists())
 
     def test_recovery_refuses_linked_runtime_or_root(self):
         outside = self.home / "outside"

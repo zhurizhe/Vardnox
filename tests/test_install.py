@@ -30,6 +30,11 @@ class InstallTests(unittest.TestCase):
                 self.assertIn("vardnox/editions/_wait.py", names)
                 self.assertIn("vardnox/core/_browser_exec.py", names)
                 self.assertIn("vardnox/core/_task_files.py", names)
+                self.assertIn("vardnox/core/browser_reader.py", names)
+                self.assertIn("vardnox/slack.py", names)
+                metadata = wheel.read(f"{dist_info}/METADATA").decode().split("\n\n", 1)[0]
+                self.assertIn("Provides-Extra: slack", metadata)
+                self.assertIn('Requires-Dist: slack-sdk>=3.53,<4; extra == "slack"', metadata)
                 self.assertIn(f"{dist_info}/entry_points.txt", names)
                 self.assertFalse(any("__pycache__" in n or n.endswith(".pyc") for n in names))
                 record = wheel.read(f"{dist_info}/RECORD").decode("utf-8").splitlines()
@@ -76,6 +81,7 @@ class InstallTests(unittest.TestCase):
                 ).strip()
 
             self.assertIn("Harness: codex not found", cli("init"))
+            self.assertEqual(json.loads(cli("slack", "status")), [])
             self.assertIn("data task", cli("preview", "data task"))
             key = cli("enqueue", "offline")
             self.assertEqual(json.loads(cli("status", key))["status"], "queued")

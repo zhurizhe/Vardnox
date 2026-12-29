@@ -151,24 +151,66 @@ class Policy:
             self.enforce(now)
 
     def reserve(self, task_id, now):
-        """Called under the worker lock and a write transaction, after preparation."""
+        """Legacy single-attempt reservation: one charge per task, as before."""
+        return self.reserve_for_candidate(task_id, now, None, None) is not False
+
+    def reserve_for_candidate(self, task_id, now, alias=None, model=None):
+        """Charge one attempt for this task and candidate.
+
+        With alias=None the historical single-attempt rule applies (a task can
+        be charged once). With an alias each candidate may be attempted at
+        most once per task, while the task can accumulate several attempts.
+        Returns the new attempt row id, or False when the task must be requeued.
+        """
         self.enforce(now)
         job = self.db.execute("SELECT status,schedule_id FROM tasks WHERE id=?", (task_id,)).fetchone()
         if job is None or job["status"] != "running":
             raise RuntimeError("Task is no longer running; invocation refused")
-        if self.db.execute("SELECT 1 FROM call_attempts WHERE task_id=?", (task_id,)).fetchone():
-            raise RuntimeError("Task already has a charged attempt; invocation refused")
+        if alias is None:
+            if self.db.execute("SELECT 1 FROM call_attempts WHERE task_id=?", (task_id,)).fetchone():
+                raise RuntimeError("Task already has a charged attempt; invocation refused")
+        else:
+            if self.db.execute("""SELECT 1 FROM call_attempts WHERE task_id=? AND alias=?""",
+                               (task_id, alias)).fetchone():
+                raise RuntimeError("Candidate already has a charged attempt for this task; invocation refused")
         rule = self.db.execute("SELECT auto_pause_reason FROM schedules WHERE id=?",
                                (job["schedule_id"],)).fetchone()
         if self.reasons(now) or rule and rule[0]:
             self.db.execute("UPDATE tasks SET status='queued',started=NULL WHERE id=?", (task_id,))
             return False
         day = utc_day(now)
-        self.db.execute("INSERT INTO call_attempts(task_id,day,charged_at) VALUES(?,?,?)", (task_id, day, now))
+        number = self.db.execute("SELECT count(*) FROM call_attempts WHERE task_id=?",
+                                 (task_id,)).fetchone()[0] + 1
+        cur = self.db.execute("""INSERT INTO call_attempts
+            (task_id,day,charged_at,attempt_no,alias,model,outcome)
+            VALUES(?,?,?,?,?,?,'started')""", (task_id, day, now, number, alias, model))
         self.db.execute("UPDATE policy_days SET used=used+1 WHERE day=?", (day,))
         self.db.execute("UPDATE policy_state SET last_day=? WHERE id=1", (day,))
         self.enforce(now)
-        return True
+        return cur.lastrowid
+
+    def finish_attempt(self, attempt_id, outcome, error_code=None, now=None):
+        now = time.time() if now is None else now
+        self.db.execute("""UPDATE call_attempts SET outcome=?,error_code=?,finished_at=?
+            WHERE id=?""", (outcome, error_code, now, attempt_id))
+
+    def set_cooldown(self, pool_key, until, reason, now):
+        self.db.execute("""INSERT INTO model_cooldowns(pool_key,until,reason,updated)
+            VALUES(?,?,?,?) ON CONFLICT(pool_key) DO UPDATE SET
+            until=excluded.until,reason=excluded.reason,updated=excluded.updated""",
+                        (pool_key, until, reason, now))
+
+    def clear_cooldown(self, pool_key):
+        self.db.execute("DELETE FROM model_cooldowns WHERE pool_key=?", (pool_key,))
+
+    def cooldowns(self, now=None):
+        rows = self.db.execute("SELECT * FROM model_cooldowns").fetchall()
+        result = {}
+        for row in rows:
+            # until is NULL for quota exhaustion that needs manual recovery.
+            if row["until"] is None or row["until"] > (time.time() if now is None else now):
+                result[row["pool_key"]] = float("inf") if row["until"] is None else row["until"]
+        return result
 
     def resume(self, now):
         row = self.row()

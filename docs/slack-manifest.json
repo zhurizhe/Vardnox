@@ -1,0 +1,27 @@
+{
+  "display_information": {
+    "name": "Vardnox",
+    "description": "Send private tasks to your own Vardnox worker and receive replies in the same thread."
+  },
+  "features": {
+    "app_home": {
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
+    "bot_user": {
+      "display_name": "Vardnox",
+      "always_online": false
+    }
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": ["im:history", "chat:write"]
+    }
+  },
+  "settings": {
+    "socket_mode_enabled": true,
+    "event_subscriptions": {
+      "bot_events": ["message.im"]
+    }
+  }
+}

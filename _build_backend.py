@@ -1,6 +1,6 @@
-"""In-tree PEP 517 backend for Vardnox's zero-dependency, pure-Python package.
+"""In-tree PEP 517 backend for Vardnox's pure-Python package.
 
-The runtime uses only the standard library, so installing from a checkout must
+The base install uses only the standard library, so installing from a checkout must
 not require downloading build tools. This backend declares no build requirements.
 """
 
@@ -52,6 +52,10 @@ def _metadata(project: dict) -> bytes:
         f"Summary: {project['description']}",
         f"Requires-Python: {project['requires-python']}",
     ]
+    for extra, requirements in project.get("optional-dependencies", {}).items():
+        lines.append(f"Provides-Extra: {extra}")
+        for requirement in requirements:
+            lines.append(f'Requires-Dist: {requirement}; extra == "{extra}"')
     license_path = _license_file(project)
     if license_path is not None:
         first_line = next(

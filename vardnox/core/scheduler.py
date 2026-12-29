@@ -8,6 +8,8 @@ from contextlib import suppress
 from pathlib import Path
 
 from ._task_files import recover_task_files
+from .browser import load_browser_config, session_slot
+from .errors import TaskFailure
 from .governance import bound_timeout, execution_timeout, read_config
 from .policy import load_policy
 from .state import State
@@ -70,6 +72,9 @@ def work(home: Path, state: State, load_harness: HarnessLoader, *, once: bool) -
                 if state.policy.reasons(now):
                     job = None
                 else:
+                    # A pending paid-fallback request nobody answered must not
+                    # block its conversation forever: expire it on this tick.
+                    state.expire_approvals(now)
                     state.materialize(now)
                     # Preserve the existing rollback boundary for policy/config
                     # changes made during cron calculation/materialization.
@@ -80,8 +85,8 @@ def work(home: Path, state: State, load_harness: HarnessLoader, *, once: bool) -
             cursor = report_events(state, cursor)
             if job is not None:
                 try:
-                    entered = execute(home, state, harness, job, timeout,
-                                      lock_fd=lock.fileno(), config=config)
+                    entered = _run_claimed(home, state, harness, job, timeout,
+                                           lock_fd=lock.fileno(), config=config)
                 finally:
                     cursor = report_events(state, cursor)
                 if not entered:
@@ -94,3 +99,56 @@ def work(home: Path, state: State, load_harness: HarnessLoader, *, once: bool) -
                 return
             if job is None:
                 time.sleep(2)
+
+
+def _cancel_browser_task(state: State, task_id: int, reason: str, *, outcome: str = "denied") -> None:
+    state.finish(task_id, "cancelled", error="Browsing request not executed.",
+                 error_code="browser_denied" if outcome == "denied" else "browser_unavailable",
+                 browser_outcome=outcome, browser_reason=reason)
+
+
+def _run_claimed(home, state, harness, job, timeout, *, lock_fd, config) -> bool:
+    """Execute a claimed task, applying per-task browser authorisation.
+
+    Restricted browser preflight is deliberately placed after claiming and
+    before the attempt reservation: an unavailable browser cancels only this
+    browsing task and never blocks ordinary chat or another claim.
+    """
+    if not state.is_browser_task(job["id"]):
+        return execute(home, state, harness, job, timeout, lock_fd=lock_fd, config=config)
+    with state.write_transaction():
+        latest = read_config(home)
+        binding = state.browser_binding(job["id"], latest)
+        if binding is None:
+            binding = state.web_binding(job["id"], latest)
+    if binding is None:
+        _cancel_browser_task(state, job["id"], "authorization_changed")
+        return True
+    check_browser = getattr(harness, "check_browser", None)
+    if check_browser is None:
+        _cancel_browser_task(state, job["id"], "browser_unavailable", outcome="unavailable")
+        return True
+    try:
+        check_browser()
+    except (OSError, ValueError, RuntimeError) as exc:
+        if "Restart the worker" in str(exc):
+            raise  # Runtime/config changed underneath us: existing stop rule.
+        with suppress(OSError):
+            print(f"Browsing task #{job['id']} cancelled: browser preflight failed", file=sys.stderr)
+        _cancel_browser_task(state, job["id"], "browser_unavailable", outcome="unavailable")
+        return True
+    try:
+        limit = load_browser_config(latest).max_concurrent_sessions
+    except ValueError:
+        _cancel_browser_task(state, job["id"], "browser_unavailable", outcome="unavailable")
+        return True
+    try:
+        with session_slot(home, limit):
+            return execute(home, state, harness, job, timeout, lock_fd=lock_fd,
+                           config=config, browser_binding=binding)
+    except TaskFailure as exc:
+        if exc.code == "browser_busy":
+            # Slot held: no browser started and nothing charged yet.
+            _cancel_browser_task(state, job["id"], "browser_busy", outcome="unavailable")
+            return True
+        raise

@@ -1,9 +1,11 @@
 # Vardnox 架构与交接
 
 沿用仓库名称 Vardnox。原讨论中的 Dot 指一个用户自托管的个人 AI 实例。
-每个实例只运行一种 Harness。`editions.load_harness` 根据实例配置加载指定适配器，
-核心不枚举供应商，也不按任务切换模型。用户通过 Harness 原生配置选择模型、
-凭据、工具和 MCP。当前只支持 Codex CLI。明确排除 Claude Code。
+每个实例只运行一种 Harness。`editions.load_harness` 根据实例配置加载指定适配器。
+没有 `[models]` 时保持旧行为：用户通过 Harness 原生配置选择模型、凭据、工具和 MCP。
+配置 `[models]` 后，Vardnox 按优先级为每次调用选择候选，Codex 适配器只在本次调用追加
+对应模型与供应商覆盖项（不修改全局配置、不开放额外工具、密钥仍只来自环境变量）。
+当前只支持 Codex CLI。明确排除 Claude Code。
 
 ## 安装与首次设置
 
@@ -14,9 +16,9 @@
   也不触碰 `~/.vardnox` 中的用户数据。重复执行会重新安装同一路径的 venv 并刷新链接，
   保留既有数据。`PYTHON=/path/to/python3` 可指定解释器。
 - 构建后端为仓库内 `_build_backend.py`，`pyproject.toml` 声明 `requires = []`。
-  运行时与构建都不依赖第三方包，因此在无网络、无 setuptools 的干净 venv 中，
+  基础运行时与构建都不依赖第三方包，因此在无网络、无 setuptools 的干净 venv 中，
   `pip install .` 与 `install.sh` 均可安装（`pipx install .` 亦可；pipx 首次
-  初始化自身环境时可能需要网络）。
+  初始化自身环境时可能需要网络）。可选的 `.[slack]` 另装 Slack 官方 SDK。
 - 首次设置由 `vardnox init` 完成：首次创建 `config.toml` 时检测 PATH 上的
   `codex`，找到则把绝对路径写入 `[harness].executable`，未找到则保留
   `"codex"`（安装后可按 PATH 解析）并输出离线指引。
@@ -58,15 +60,19 @@ daily_call_limit = 10
 | 模块 | 已实现的边界 |
 | --- | --- |
 | Gateway | `core/gateway.py` 提供本地 CLI，支持初始化（含首次 Harness 检测）、预览、入队、查询、取消、周期规则管理和 systemd 服务管理，以及启动工作进程 |
+| Slack | `slack.py` 提供可选的[单用户私信与指定频道 @ 入口](slack.zh-CN.md)。独立进程通过 Socket Mode 收件，同一事务写任务与事件路由，按原绑定回传结果。它不调用 Harness。私信首词 `浏览` 在显式受限模式下绑定单个网页任务（见“受限浏览器模式”） |
 | Scheduler | `core/scheduler.py` 以文件锁限制每个数据目录只有一个工作进程。策略放行后才生成到期任务，按到期时间、ID 顺序领取可运行任务；空闲时每两秒检查一次 |
 | Policy | `core/policy.py` 管理实例及周期规则连续失败计数、人工恢复、UTC 日调用预算和本地事件。与任务共用同一 SQLite 数据库 |
 | Schedule | `core/schedule.py` 解析 5 段 cron（本地时区、分钟粒度）和 `--every` 间隔，计算下一次到期时间并合并错过的触发 |
 | Service | `core/service.py` 生成并管理 systemd 用户单元，`install` 校验执行开关、写入单元、执行 `daemon-reload` 和 `enable --now`，失败时回滚 |
 | Governance | `core/governance.py` 每次领取前检查执行开关及超时，执行前加载当前宪法、身份、用户资料和目标 |
-| Browser | `core/browser.py` 解析并校验 `[browser]`，预检 Playwright MCP 运行时，生成注入 Codex 的 `vardnox_browser` MCP 配置，并用本地槽位锁限制并发浏览器会话 |
+| Browser | `core/browser.py` 解析并校验 `[browser]`，预检 Playwright MCP 运行时，生成注入 Codex 的 `vardnox_browser` MCP 配置，并用本地槽位锁限制并发浏览器会话。`core/browser_reader.py` 实现受限单页读取器与只暴露 `read_page()` 的 stdio MCP 适配层 |
 | Memory | `core/memory.py` 读取用户维护的 MEMORY.md。回复只进入任务记录，不自动写成长期记忆 |
-| Supervisor | `core/supervisor.py` 在上下文就绪后、进入 `Harness.run` 前提交调用记录。占额后崩溃也不退款。调用结束后记录结果或中断 |
-| State | `core/state.py` 用 SQLite 持久化任务、到期时间、开始与结束时间、状态、回复、错误以及周期规则 |
+| Supervisor | `core/supervisor.py` 在上下文就绪后、进入 `Harness.run` 前提交调用记录；多候选时每候选每任务最多一次、逐次占额并记录；仅额度耗尽/429 切换；全部不可用时暂停等待收费审批或明确失败。占额后崩溃也不退款 |
+| State | `core/state.py` 用 SQLite 持久化任务、到期时间、开始与结束时间、状态、回复、错误、周期规则、多尝试账本、冷却、审批、对话分支与浏览进度（结构版本 3） |
+| Models | `core/models.py` 校验 `[models]` / `[providers]`、候选权限与数据类别、凭据引用、配置指纹、冷却池与顺序选择；`vardnox models check/reset` |
+| Conversation | `core/conversation.py` 从本地已成功投递的 Slack 轮次组装受限上下文；支持主线、线程分支、`新对话`、投递缺口与截断标注、网页公开上下文过滤 |
+| Web Reader | `core/web_reader.py` 实现 `public_web` 模式的受控工具（`search_web`、`open_page`、`web_action`）、公开地址逐跳校验、限额、只读动作白名单、进度缓存与进程组回收 |
 
 适配器 `editions/codex.py` 将提示词写入标准输入，使用临时会话和只读沙箱，
 从临时文件读取最终回复。超时或操作员中断时终止子进程组。没有自动重试。
@@ -101,7 +107,7 @@ LD_LIBRARY_PATH = "/path/to/sysroot/lib"
 - `[browser.env]` 只传给浏览器 MCP 进程。预检直接设置子进程环境。执行时，worker 将已验证的值写入任务私有临时目录下的
   权限为 `0600` 的 `browser-env.json`，启动器读取后用 `execve` 启动 MCP。命令行只传文件路径和启动参数。
   目录位于 `<home>/runtime/codex-runs/`，权限 `0700`；`reply.txt` 也预建为 `0600`。任务正常结束、失败、
-  超时或可处理的中断会删除这两个受管文件。worker 遭 `SIGKILL` 后，持锁等待进程保留文件直到旧前台 Harness
+  超时或可处理的中断会删除这些受管文件（`reply.txt`、`browser-env.json`，受限模式的 `reader.sock`）。worker 遭 `SIGKILL` 后，持锁等待进程保留文件直到旧前台 Harness
   结束，供 MCP 延迟启动和重连使用，再回收文件；若整个调用进程组被终止，则由下次取得实例锁的 worker 回收。
   回收核对目录和锁文件的归属标记，只删除固定受管文件，最后删除标记；不跟随符号链接，不扫描全局临时目录，
   不删除未知文件。旧版本遗留的全局临时目录无法可靠归属，不在自动回收范围内。
@@ -116,11 +122,47 @@ LD_LIBRARY_PATH = "/path/to/sysroot/lib"
   `default_tools_approval_mode = "approve"`，使非交互 `codex exec` 可自动批准该服务器工具。
 - 运行中修改 `[browser]`、浏览器运行时文件变化或 Codex 可执行文件变化都会在下次领取前使 worker 退出，
   需重启 worker；未领取任务保留在队列中。
-- 边界：模型通过 Codex 的 MCP 工具自主操作浏览器；Playwright MCP 运行在 Codex 沙箱之外，
+- 完整模式边界：模型通过 Codex 的 MCP 工具自主操作浏览器；Playwright MCP 运行在 Codex 沙箱之外，
   具有 worker 用户与网络权限，可访问网页并生成页面快照/文件。Codex 原生配置中的其他 MCP 服务器
   （如 `[mcp_servers.playwright]`）仍属 Harness 原生工具，不受 `[browser].enabled` 控制；
   若要让 Vardnox 成为唯一浏览器入口，应移除原生重复配置。`headless = false` 需要可用显示环境。
   浏览器进程随 Codex 进程组一起终止；主动脱离进程组的后台进程不在覆盖范围内。
+
+### 受限浏览器模式（`[browser].mode = "slack_dm"`）
+
+**修复目标，尚未通过常驻验收。** 受限模式复用 Codex 适配器。以下约束与[计划 B5 和 R01–R11](slack-browser-plan.zh-CN.md)共同定义验收标准。全量模式的领取前浏览预检及进程组说明不适用于此模式。
+
+- 配置：`mode = "slack_dm"` 加非空 `allowed_origins`（仅 `https://主机`，443 端口），要求 `headless = true`；
+  `args` 拒绝 `--save-session`、`--storage-state`、`--cdp-endpoint`、`--user-data-dir` 等扩大权限或保存状态的选项。
+  `[slack].enabled = true` 时若 `[browser]` 启用而 `mode` 不是 `slack_dm`，`load_browser_config`（`check` 与 worker 均调用）直接报错。
+- 入口：`slack.py` 仅按静态配置和消息决定路由，不能因运行时缺失降级为普通聊天。在既有校验后解析首词 `浏览`，把规范地址写入 `browser_tasks`（与 `slack_messages` 同一事务）。
+  不合规、未批准来源或频道 @ 的浏览请求创建脱敏的 `cancelled` 任务并记录固定原因码，原始链接与凭据不落库。
+- 授权：`state.browser_binding(task_id, config)` 联查 `browser_tasks` 与 `slack_messages`，要求私信（`D…`）、
+  配置的应用/工作区/用户一致、来源仍在 `allowed_origins`。`scheduler._run_claimed` 在领取后、占额前做受限预检
+  （`harness.check_browser()`），失败只取消该浏览任务，不影响普通聊天；`supervisor.execute` 在占额事务内再次核对绑定，
+  变更即取消且不占额。
+- 两种受限任务均从本次私有目录启动。配置候选使用独立 `HOME`、`CODEX_HOME` 和指定的模型凭据。未配置候选时保留原生登录与接口配对。每次在同一工作目录、环境和覆盖参数下用 `codex mcp list --json` 核对唯一服务、启动命令、参数和环境。清单异常以 `browser_preflight` 停止，不启动模型。此检查发生在领取占额之后，计入本次超时，不新增一次占额。
+- 读取器在握手前自检工具和资源接口。两个模式均设置 `required = true`、`startup_readiness = "connection"`，启动上限 30 秒且受任务总时限约束。模型请求中的原生函数在真实 CLI 回环验收时核对。临时配置目录的设备号和 inode 写入所有权标记，正常退出或恢复时只递归回收本次登记的目录。
+- 读取：`editions/codex.py::_run_restricted` 启动 `core/browser_reader.py::ReaderSession`，在任务私有目录创建
+  权限 `0600` 的 unix socket，并向 Codex 注入只暴露 `read_page`（`enabled_tools = ["read_page"]`）的 stdio MCP 适配层。
+  适配层不接受参数，只把请求转发给 worker；worker 侧 `read_page()` 用最小环境白名单启动 Playwright MCP
+  （追加 `--no-webmcp --block-service-workers --allowed-origins … --output-dir …`），每个任务最多导航一次并缓存结果。
+  导航及每次快照都必须与绑定来源一致，最终地址随最后有效正文确定。仅有加载提示时继续等待；HTTP 4xx/5xx、登录墙、空正文、跨来源跳转和导航错误分别映射为固定失败类别；
+  正文超过 12,000 字符时截断并标注。结构化读取凭据（结果类别、最终地址、标题、UTC 时间、是否截断、HTTP 状态）
+  由 worker 用一次性调用标识核对任务与请求地址，成功时只将审计字段与终态同事务写入 `browser_tasks`。无标题时保留来源和时间。
+- 上下文：`governance.compose_browser` 只含宪法、任务原文与浏览限制，不含身份、用户资料、目标与记忆。
+- 终态：读取成功 `succeeded` + `browser_outcome = read`；页面级失败 `cancelled` + `browser_outcome = unavailable`
+  （保留已占额度，不改变连续失败计数，不保存模型答案）；授权失效 `cancelled` + `browser_outcome = denied`（不占额）；
+  未调用工具、记录错配和 MCP 运行时故障分别以 `browser_no_read`、`browser_record` 和 `browser_runtime` 失败，计入连续失败。
+- 清理：统一任务截止时间。超时或中断先停止读取，回收独立 MCP 进程组和浏览器子进程，再释放槽位。socket 位于任务私有目录（路径过长时通过 `/tmp/vnxr-*` 短符号链接绑定，并在 `reader-link.txt` 登记）；
+  `_task_files.py` 的受管文件名单包含 `reader.sock`、`reader-link.txt`，崩溃回收同时删除已登记的短符号链接，
+  不删除未知文件。Playwright 输出目录以 `1733` 权限在系统临时目录创建（浏览器用户可能不同于 worker 用户，
+  仅可创建不可列举），其中只有临时页面快照 YAML，由 worker 在调用结束时删除。
+- 边界：`allowed_origins`、`--allowed-origins` 与重定向校验都是应用层约束，受限模式本身不建立网络出口隔离；
+  当前默认仍以 worker 用户和网络权限运行，不能用于常驻试用。试用前必须部署并复验主机侧隔离，例如
+  用独立低权限用户运行 Playwright MCP 与 Chromium（`[browser].command` 指向降权包装脚本、`[browser.env]`
+  将 HOME 指向专用目录），用 nftables 按该用户 uid 只放行到本机允许列表 CONNECT 代理，代理校验主机名与解析地址
+  （拒绝私网、回环、链路本地和元数据地址），`[browser].args` 追加 `--proxy-server`。历史合成站点结果仅适用于当时的隔离环境。
 
 ### 排查执行失败
 
@@ -135,6 +177,11 @@ LD_LIBRARY_PATH = "/path/to/sysroot/lib"
 | `timeout`、`interrupted` | 先检查任务是否已产生部分结果，再决定是否重新入队 |
 | `no_reply`、`invalid_reply` | 最终回复文件是否为空、编码是否为 UTF-8 |
 | `browser_busy` | 浏览器会话槽位已满（达到 `max_concurrent_sessions`），确认无遗留会话后重新提交 |
+| `browser_no_read` | 模型未调用 `read_page()` 或未产生可信读取记录，检查模型与 MCP 接线后重新提交 |
+| `browser_record` | 读取凭据与任务绑定不一致，检查读取器日志后再决定是否重新提交 |
+| `browser_denied` | 浏览授权已撤销或不再覆盖该任务；未占额，不访问网页 |
+| `browser_unavailable` | 页面级读取失败（任务 `cancelled`，无模型答案）；或浏览器运行时不可用导致浏览任务被取消 |
+| `browser_preflight` | 受限模式预检失败，修复浏览器运行时后重新提交浏览请求 |
 | `process_exit`、`unknown` | 查看退出码或信号，检查本机 CLI 和工作环境 |
 
 Codex 非零退出时，适配器只分析标准错误末尾最多 8 KiB 内的最后一行。
@@ -258,7 +305,7 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 
 - 本地单用户、可信目录。任务、回复和记忆明文存储。宪法作为提示词传入，硬限制只有程序实际检查和 Harness 实际执行的部分。只读参数无法替代对原生工具、钩子及数据外发的审查。
 - 预览展示 Vardnox 拼接的文本。入队后若资料发生变化，执行时使用新内容。Harness 还可能添加自身上下文。
-- 支持立即、延迟一次性任务和周期规则（`--every` 或 5 段 cron）。worker 为前台常驻进程；Linux 上可用 `service install` 安装 systemd 用户服务，macOS 与无 systemd 环境需自行保持进程运行。浏览器能力通过 `[browser]` 配置与 Playwright MCP 注入接入；未接入 Web、消息渠道或跨会话恢复。实际费用和剩余额度未知。
+- 支持立即、延迟一次性任务和周期规则（`--every` 或 5 段 cron）。worker 为前台常驻进程；Linux 上可用 `service install` 安装 systemd 用户服务，macOS 与无 systemd 环境需自行保持进程运行。浏览器能力通过 `[browser]` 配置与 Playwright MCP 注入接入；Slack 私信浏览要求显式 `mode = "slack_dm"` 与来源清单，且不提供网络出口隔离。Slack 私信及可选指定频道入口需单独启动，暂不支持 Web 或跨会话恢复。实际费用和剩余额度未知。
 - 安装脚本面向 macOS/Linux 的 POSIX shell。Linux 基线 77 项测试与第 8 步隔离候选包 103 项测试均通过，离线冒烟通过；隔离 systemd 启停、故障恢复与启动限流已实测。Windows 与开机自启未验证。
 - [失败与额度策略](failure-policy.zh-CN.md)只限制本实例的 Harness 尝试次数。告警仅在本地保存和输出，未接入外部通知。
 - 源码基线 `2c6cda5` 已在隔离常驻 systemd worker 下完成一次 Codex/Kado 浏览器任务并落库。任务结束后仍有 4 个 Git 抓取进程，停止临时单元后退出。该次调用未采到 Node MCP 环境，默认密钥过滤行为仍为 NOT_TESTED。实际额度消耗未知。故障与浏览器实验中真实 Codex、真实 MCP 和 Harness 替身的范围见[运行时记录](linux-runtime-validation.zh-CN.md)。
@@ -269,3 +316,13 @@ SIGKILL 后立即重启被阻止、旧调用退出后恢复。验证限于短时
 
 1. 增加第二个适配器时复用相同的检查、执行接口及个人数据。候选包括 DeepSeek、Gemini 和 WorkBuddy，逐个验证非交互能力、模型配置和分发条件。每个实例只加载所选适配器。
 2. 拟提供 `harness list`、`harness status` 和 `harness switch`。切换前暂停领取，等当前任务完成或由用户中止。先验证新环境再保存绑定，失败时保留原配置。切换后由用户复核待执行任务再恢复，原生会话不承诺迁移。
+
+
+### 下一阶段：多模型、审批、连续对话与公开网页（结构版本 3）
+
+- **数据库**：`State` 升级到 `PRAGMA user_version = 3`。`call_attempts` 改为多行账本（`id` 主键、`attempt_no`、`alias`、`model`、`outcome`、`error_code`、`finished_at`），旧单次记录迁移为 `outcome='legacy'`；新增 `model_cooldowns`、`approvals`、`conversation_branches` 表；`tasks` 增加 `conv_key`、`data_class`；`slack_messages` 增加事件时间、对话键、分支、父分支、根消息、类型等字段；`browser_tasks` 增加 `web_mode`、`web_query`、`sources`、`progress`。迁移在单写事务中完成，可中断重试。
+- **多模型配置**：`[models]` + `[[models.candidates]]` + `[providers.<name>]`，字段与校验见[需求规格](requirements-next.zh-CN.md)与[Slack 产品文档](slack.zh-CN.md)。候选配置指纹用于绑定收费审批；审批后配置变化即拒绝调用。
+- **尝试与切换**：`supervisor.execute` 固定本轮提示词，逐次在写事务中检查开关/绑定/暂停/预算/总时限/审批并占额；仅 `quota` 与 `rate_limit` 继续下一候选；其他失败立即终止且不切换。`_execute_legacy` 保留无 `[models]` 时的原单次行为。
+- **收费审批**：自动候选耗尽且有收费候选时任务转 `awaiting_approval` 并释放资源；Slack 私信审批线程记录在 `approvals`（含候选、模型、指纹、原因、上下文范围、费用、有效期、消息 ts）；精确指令仅在该线程由授权用户消费。获批后任务重新入队，调用前同一事务内复核并消费授权。本地任务用 `vardnox approval` 审批。
+- **连续对话**：Slack 入口写入 `conv_key`/`branch_id` 等；`conversation.build_history` 只取成功且 `delivery='sent'` 的 `chat`/`browser` 轮次，限制长度并标注截断/投递缺口；`新对话` 递增分支并立即返回控制回复，不调用模型；公开网页任务只带 `browser` 轮次与来源。
+- **公开网页**：`browser.mode = "public_web"` 与 `slack_dm` 并存。`core/web_reader.py` 的 stdio MCP 适配层只提供三个业务工具，两种受限模式的隔离和原生资源函数例外见[需求 R5](requirements-next.zh-CN.md#6-r5-自主搜索与跨站浏览)；worker 侧 `WebSession` 启动独立 Playwright MCP 进程、逐跳校验公开地址、限制站点/页面/动作数、拒绝登录与写入类控件、保存可信进度并在结束时终止整个进程组。子资源与网络出口隔离仍属部署层职责。

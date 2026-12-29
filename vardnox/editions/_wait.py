@@ -35,7 +35,7 @@ def main() -> int:
             orphaned = False
         os.close(watch_fd)
         if orphaned:
-            remove_task_files(home, task_name, lock_fd)
+            remove_task_files(home, task_name, lock_fd, reap_reader=True)
     if code < 0:
         if -code not in (signal.SIGKILL, signal.SIGSTOP):
             signal.signal(-code, signal.SIG_DFL)

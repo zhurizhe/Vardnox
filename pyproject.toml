@@ -12,5 +12,8 @@ requires-python = ">=3.11"
 license = {file = "LICENSE"}
 dependencies = []
 
+[project.optional-dependencies]
+slack = ["slack-sdk>=3.53,<4"]
+
 [project.scripts]
 vardnox = "vardnox.__main__:main"

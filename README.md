@@ -3,8 +3,10 @@
 A lightweight, always-on personal AI system.
 
 **Early scaffold.** One instance runs one configured harness. Vardnox owns
-the queue, personal context and run history. Codex owns model selection,
-credentials and tools. No model calls are enabled by default.
+the queue, personal context, run history and, when `[models]` is configured,
+ordered model-candidate selection and fallback. Codex owns credentials and
+native tools; secrets stay in environment variables. No model calls are
+enabled by default.
 
 ## Install
 
@@ -21,14 +23,14 @@ The installer creates an isolated virtual environment under
 Codex or touches `~/.vardnox`. Set `PYTHON=/path/to/python3` to choose the
 interpreter or `VARDNOX_BIN_DIR` to change the link directory. Re-running the
 script upgrades the installed command and preserves your data. The package has
-no build or runtime dependencies, so `pip install .` also works offline in a
+no required build or runtime dependencies, so `pip install .` also works offline in a
 clean virtual environment. `pipx install .` is an alternative when pipx is
 already available.
 
 ## Try it offline
 
 You can also run directly from this checkout on macOS or Linux with Python
-3.11+ and SQLite 3.35+. The runtime uses only the standard library.
+3.11+ and SQLite 3.35+. The base runtime uses only the standard library.
 
 ```sh
 python3 -m vardnox init
@@ -61,6 +63,35 @@ For a failed task, run `python3 -m vardnox status ID`. The `error` field
 describes the failure, `error_code` gives its category and `hint` suggests
 what to check. Older entries may have no category or hint. Inspect any
 partial work before resubmitting. Vardnox never retries automatically.
+
+## Slack direct messages and optional channel mentions
+
+Use a dedicated Slack app to queue tasks from one trusted member in one
+workspace. The foreground bridge uses Socket Mode and needs no public HTTP
+endpoint. It is disabled by default. See the [setup guide / 接入说明](docs/slack.zh-CN.md)
+and [Slack app manifest](docs/slack-manifest.json).
+
+Install with `python -m pip install '.[slack]'` in the Vardnox virtual
+environment. Set `enabled = true`, `app_id`, `team_id` and `user_id` under
+`[slack]` in your home's `config.toml`. Supply `VARDNOX_SLACK_APP_TOKEN` and
+`VARDNOX_SLACK_BOT_TOKEN` only to the bridge process.
+
+```sh
+vardnox slack check    # online credential checks, no messages
+vardnox slack serve    # receive DMs and post replies to their original threads
+vardnox slack status   # local delivery status, no network
+```
+
+The bridge accepts tasks even with execution disabled. Review the queue before
+starting the worker separately. Each DM is a new task with the same personal
+context, tools and call limits as a local job. Successful replies can include
+private data and are sent to Slack. Local and scheduled jobs stay local.
+
+Optional channel mentions require the `app_mention` subscription,
+`app_mentions:read`, app membership, and an explicit `channel_ids` allowlist.
+Only the configured owner can trigger jobs. Channel replies are status-only
+unless `channel_results = true` is explicitly enabled; use an isolated instance
+without private context for shared channels. See the setup guide.
 
 ## Recurring tasks
 
@@ -204,6 +235,71 @@ worker's user and network privileges outside the Codex sandbox. Headed mode
 (`headless = false`) requires a display. Only enable browser access for tasks
 and pages you trust.
 
+### Restricted single-page mode for Slack DMs
+
+An instance with `[slack].enabled = true` cannot use the full browser injection
+above: `check` and the worker reject that combination. To let the configured
+owner read one approved page per direct message, opt in explicitly:
+
+```toml
+[browser]
+enabled = true
+mode = "slack_dm"
+allowed_origins = ["https://example.com"]
+headless = true
+# command / args / [browser.env] as above
+```
+
+In this mode a DM whose first word is `浏览` followed by a single HTTPS URL on
+an allowed origin (no query, fragment, credentials or non-443 port) becomes a
+browsing task; the worker re-checks the persisted Slack binding and current
+origin list before reserving quota. Ordinary chat, channel mentions, CLI,
+scheduled and older queued tasks never inherit browser tools. The single-page adapter
+provides one argument-less business tool, `read_page()`. Navigation,
+origin/redirect checks, HTTP errors, login walls, truncation and the structured
+read record stay in the worker. The browser runs with a minimal environment
+allowlist, and the browsing prompt omits identity, profile, goals and memory.
+A page that cannot be read ends as `cancelled` with a fixed notice, keeps any
+reserved attempt and does not change the failure counter; a model that never
+calls `read_page()` fails with `browser_no_read`. See the
+[setup guide](docs/slack.zh-CN.md) for message syntax, notices and rollback.
+
+Both restricted modes require the task's `vardnox_browser` service to start
+before the first model request. Codex may include its three native resource
+helpers. Both readers reject listing resources, listing templates and reading
+a URI. Configured model candidates use a private per-attempt Codex home.
+For native login, keep the original provider configuration free of other MCP
+services. A failed inventory check stops the attempt.
+
+## Next development features (offline)
+
+These features are implemented and covered by offline tests; real Slack/model/
+browser acceptance is still pending. See [requirements](docs/requirements-next.zh-CN.md),
+[Slack product guide](docs/slack.zh-CN.md) and [validation notes](docs/next-development-validation.zh-CN.md).
+
+- **Continuous Slack conversations**: DM main window keeps recent confirmed
+  turns; thread replies inherit the root branch without crossing branches;
+  `新对话` resets the branch without deleting records. Only delivered,
+  succeeded turns enter the prompt; truncation and delivery gaps are marked.
+- **Multiple model candidates**: configure `[models]` and `[[models.candidates]]`
+  with `[providers.<name>]`; `vardnox models check` validates duplicate aliases,
+  references and missing credentials; `vardnox models reset [alias]` clears
+  cooldowns. Without `[models]` the old single-interface behaviour is unchanged.
+- **Quota / 429 fallback**: only provider-confirmed quota exhaustion or HTTP 429
+  switches to the next automatic candidate (once per candidate per task).
+  Every attempt is charged and recorded; the local daily budget is never
+  bypassed; paid candidates are never auto-called.
+- **Per-request paid approval**: when automatic candidates are exhausted, the
+  task pauses as `awaiting_approval` and asks the authorised user in a Slack DM
+  approval thread. Exact `允许 #ID` / `拒绝 #ID` replies are bound to the user,
+  task, thread, candidate fingerprint and expiry; one approval starts one call.
+  Local tasks use `vardnox approval list|approve|reject`.
+- **Public web search and read-only interaction**: `[browser] mode = "public_web"`
+  adds controlled `search_web`, `open_page` and `web_action` tools with
+  per-hop public-address checks, site/page/action limits, no login, no external
+  writes, source provenance and cached progress across 429 fallback. The
+  single-page `slack_dm` mode remains available.
+
 ## Failure gates and daily call limits
 
 Each home defaults to three consecutive failures and ten Harness call attempts
@@ -236,7 +332,7 @@ a call. `policy events` reads durable safe metadata in event-ID order; use
 `--after` to continue after the last event seen. Events contain no task text,
 reply, native output, URLs, paths, environment values or credentials. They also
 print to the terminal/systemd journal on a best-effort basis; the database is
-the durable record. No external notifications are sent.
+the durable record. Policy events stay local, including when Slack is enabled.
 
 Failures count only on the first `running` → `failed` transition, regardless of
 error category. Success resets the instance counter and the task's rule counter;
