@@ -1,6 +1,6 @@
 # Vardnox 工作交接
 
-2026-12-29 下一阶段六项任务（连续对话、多模型配置、接口自动切换、收费审批、自主搜索、跨站浏览与未登录交互）已完成离线实现与离线测试；需求规格见[需求文档](requirements-next.zh-CN.md)，验证边界见[验证记录](next-development-validation.zh-CN.md)。真实环境验收进展见[公开网页 Linux 实机验收记录](linux-public-web-acceptance.zh-CN.md)：提交 `e2d9c37` 修复真实 MCP 协议兼容（快照文件引用、`target` 参数）与 Python 3.13 清理问题；Linux 全量 315 项测试通过；R5-10 隔离验收 20/20 通过；R5-15 用真实 Kado + 真实 Chromium + 公开代理完成无 URL 对比并独立核对；J-07 真实 Slack 联合验收待授权用户发送私信，候选实例、代理、bridge、worker 与 nftables 隔离规则已就绪（原 Slack 服务已停用，验收后恢复）。[最新离线复验](next-development-automation.zh-CN.md)中 324 条离线验收记录全部通过，全量 312 个方法通过、1 个跳过。
+2026-12-29 下一阶段六项任务（连续对话、多模型配置、接口自动切换、收费审批、自主搜索、跨站浏览与未登录交互）已完成离线实现与离线测试；需求规格见[需求文档](requirements-next.zh-CN.md)，验证边界见[验证记录](next-development-validation.zh-CN.md)。真实环境验收进展见[公开网页 Linux 实机验收记录](linux-public-web-acceptance.zh-CN.md)：提交 `e2d9c37` 修复真实 MCP 协议兼容（快照文件引用、`target` 参数）与 Python 3.13 清理问题；Linux 全量 315 项测试通过；R5-10 隔离验收 20/20 通过；R5-15 用真实 Kado + 真实 Chromium + 公开代理完成无 URL 对比并独立核对；J-07 真实 Slack + Kado + 公网联合验收已完成（4 次真实占额；普通聊天初测的“不要访问网页”意图误判已修复 `1e2126f` 并复验通过）；候选服务已停用、nftables 规则已删除、原 Slack 服务已恢复，详见验收记录。[最新离线复验](next-development-automation.zh-CN.md)中 324 条离线验收记录全部通过，全量 312 个方法通过、1 个跳过。
 
 交接更新 2026-12-28（北京时间） · 开发版本 `0.1.0.dev0` · 第 1–6 步基线 `2c6cda5`
 
