@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | R5-10 真实 Linux 浏览器出口隔离 | **PASS（20/20）** | 真实 Chromium + Playwright MCP 0.0.88 + `public_web` 读取器，独立低权限用户、专用 HOME、nftables 与可审计 CONNECT 代理 |
 | R5-15 真实公开站点比较 | **PASS（直接 Harness 链路，非 Slack）** | 真实 Kado + 真实 Codex CLI + 真实 Chromium + 公开代理，比较菜鸟教程与 W3Schools 的 Python 教程首页；4 个来源，独立 curl 核对一致 |
-| J-07 真实 Slack + 模型 + 公网联合验收 | 部分通过，待复验普通聊天 | 真实 Slack 首问、同线程追问、拒绝用例通过（3 次占额）；普通聊天因“不要访问网页”被误判为联网任务失败（`browser_no_read`），已在 `1e2126f` 修复并部署，待授权用户重发该消息复验 |
+| J-07 真实 Slack + 模型 + 公网联合验收 | **PASS（真实 Slack + 真实 Kado + 真实公网；收费审批与 429 切换为离线/模拟结果）** | 首问、同线程追问、拒绝用例通过；普通聊天初测因“不要访问网页”被误判失败（已修复），重发后通过。共 4 次真实 Harness 占额（`used = 4/10`），失败计数 0，数据库完整性 ok |
 
 本轮只证明隔离设施、受限读取器与真实浏览器在合成站点和公开站点上的行为；R5-15 走的是直接 Harness 调用（未经过 Slack 入口、任务队列与策略账本），不能替代 J-07 的真实 Slack 联调。
 
@@ -80,6 +80,18 @@
 | 首问（无 URL 比较） | #1 | **PASS** | 用户消息 `1798533167.570989`；2.2 秒后 `Task #1 · queued`；62.56 秒后 `Task #1 · succeeded` 原线程回复。读取来源 2 个：`runoob.com/python/python-tutorial.html`（读取 08:33:10Z，标题「Python 基础教程 \| 菜鸟教程」）、`w3schools.com/python/`（08:33:46Z，标题「Python Tutorial」）；回答菜鸟首节「Python 简介」、W3Schools 首节「Python Intro」，与独立 curl 核对一致。1 次尝试（kado）1 次占额，`delivery = sent` |
 | 同线程追问 | #4 | **PASS** | 用户在同一线程消息 `1798533238.129379`：“只看第二个网站，它页面里列出的第一个教程小节是什么？”；`Task #4 · queued`；40.45 秒后 `Task #4 · succeeded`，原线程回复“第二个网站是 W3Schools……第一个小节是 Python Intro”，来源 `w3schools.com/python/`（读取 08:34:23Z）。1 次尝试 1 次占额，`delivery = sent` |
 | 拒绝用例 | #3 | **PASS** | 用户消息“浏览 <http://example.com/\|example.com> 请摘要。”；`Task #3 · cancelled` 原线程回固定提示“浏览请求无效：请提供单个、无查询参数和片段的 HTTPS 页面地址。”；`browser_outcome = denied`、`browser_reason = invalid_url`，0 次尝试、0 占额 |
-| 普通聊天 | #2 | **FAIL → 已修复待复验** | 用户消息“请原样回复 VARDNOX_CHAT_OK，不要访问网页。”被入口误判为联网任务（`web_query` 记录了该句），模型未调用网页工具，任务以 `browser_no_read` 失败，原线程只收到 `Task #2 · failed`，1 次占额。根因：`_web_intent` 的否定词正则只覆盖“联网/上网/搜索…”未覆盖“访问/打开/浏览 + 网页/网站”。修复：`1e2126f` 先移除否定式网页指令再判断剩余意图，并加入 4 条离线回归；候选实例已重装并重启 bridge/worker，待授权用户重发该消息复验 |
+| 普通聊天（初测） | #2 | **FAIL → 已修复** | 用户消息“请原样回复 VARDNOX_CHAT_OK，不要访问网页。”被入口误判为联网任务（`web_query` 记录了该句），模型未调用网页工具，任务以 `browser_no_read` 失败，原线程只收到 `Task #2 · failed`，1 次占额。根因：`_web_intent` 的否定词正则只覆盖“联网/上网/搜索…”未覆盖“访问/打开/浏览 + 网页/网站”。修复：`1e2126f` 先移除否定式网页指令再判断剩余意图，并加入 4 条离线回归 |
+| 普通聊天（复验） | #5 | **PASS** | 修复部署并重启后，用户重发同一句；`Task #5 · succeeded` 原线程回复 `VARDNOX_CHAT_OK`，耗时 19.89 秒；无 `browser_tasks` 记录（普通聊天），1 次尝试 1 次占额，`delivery = sent` |
 
 说明：原句“只看第二个网站，按时间排序后最新一条是什么？”依赖可控站点的排序控件与带日期列表，已在离线 J-01–J-06 用合成站点验证；真实公网教程页无日期列表，实联追问改为针对第二个网站的等价事实追问。真实供应商、真实公网站点、真实 Slack 线程已联调；收费审批与 429 切换分支仍为离线/模拟端点结果，未调用真实收费接口。
+
+
+## 8. 收尾与恢复（2026-12-29 16:45 北京时间）
+
+- 停止并禁用 `vardnox-accept-proxy/bridge/worker`，删除三个单元文件并 `daemon-reload`；新单元均为 inactive。
+- 删除 `nftables` 表 `inet vardnox_iso`；`/etc/hosts` 无测试条目；`3128`、`443` 无监听；无残留站点/代理/Chromium/MCP 进程。
+- 恢复原 `vardnox-slack-acceptance.service` 与 `vardnox-slack-worker.service`（active），原实例策略状态未变（`used = 3`）。
+- 候选实例目录 `~/.local/state/vardnox-accept-20261229/` 保留供复核：`home/`、`iso/logs/`（`r5_10_result.json`、`j07_result.json`、`proxy-public.log` 等）。
+- 真实调用计数：直接 Harness 2 次（R5-15 对比 + 普通聊天验证）+ 真实 Slack 4 次占额（#1、#2、#4、#5）= 6 次真实 Kado 调用；#2 为缺陷导致的失败调用。未调用任何收费接口，未配置收费候选。
+- 代理公开模式日志共 993 条事件，全部为公开域名（Bing 静态资源、GitHub assets、runoob/w3schools 资源及其页面内第三方统计/广告、Chromium 后台 `content-autofill.googleapis.com` 连接失败等），无内网/回环/元数据目标；所有浏览器出站均由 `vnxweb` 经 `127.0.0.1:3128` 代理。
+- 限制：真实 Slack 联调使用了真实供应商与真实公开站点；429 切换、收费审批与拒绝分支沿用离线/模拟端点结果，未做真实故障注入或真实收费调用；原句“按时间排序后最新一条”在离线合成站点验证，真实公网使用等价追问。
