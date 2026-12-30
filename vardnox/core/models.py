@@ -21,6 +21,7 @@ _PERMISSIONS = ("auto", "paid")
 _CANDIDATE_KEYS = {
     "alias", "provider", "model", "credential", "enabled", "permission",
     "data_classes", "limit_pool", "fee_info",
+    "pricing", "unit_price", "currency",
 }
 _PROVIDER_KEYS = {"base_url", "wire_api", "env_key"}
 _MODELS_KEYS = {
@@ -60,6 +61,9 @@ class Candidate:
     legacy: bool = False
     provider_config: Provider | None = None
     credential_present: bool = True
+    pricing: str = "unknown"
+    unit_price: int = 0
+    currency: str = "USD"
 
     @property
     def pool_key(self) -> str:
@@ -76,6 +80,8 @@ class Candidate:
             "credential": self.credential, "permission": self.permission,
             "data_classes": list(self.data_classes), "limit_pool": self.pool_key,
             "fee_info": self.fee_info, "provider_config": provider, "legacy": self.legacy,
+            "pricing": self.pricing, "unit_price": self.unit_price,
+            "currency": self.currency,
         })
 
     def allows(self, data_class: str) -> bool:
@@ -213,6 +219,15 @@ def load_models_config(config: dict, env: dict | None = None) -> ModelCatalog:
         fee_info = item.get("fee_info", "")
         if not isinstance(fee_info, str) or len(fee_info) > 200:
             raise ModelConfigError(f"Candidate {alias} fee_info must be a short string")
+        pricing = item.get("pricing", "unknown")
+        if pricing not in ("free", "paid", "unknown"):
+            raise ModelConfigError(f"Candidate {alias} pricing must be 'free', 'paid' or 'unknown'")
+        unit_price = item.get("unit_price", 0)
+        if type(unit_price) is not int or unit_price < 0:
+            raise ModelConfigError(f"Candidate {alias} unit_price must be a nonnegative integer")
+        currency = item.get("currency", "USD")
+        if not isinstance(currency, str) or not currency or len(currency) > 16:
+            raise ModelConfigError(f"Candidate {alias} currency must be a short string")
         provider = providers[provider_name]
         present = bool(env.get(credential))
         candidates.append(Candidate(
@@ -220,6 +235,7 @@ def load_models_config(config: dict, env: dict | None = None) -> ModelCatalog:
             enabled=enabled, permission=permission, data_classes=tuple(data_classes),
             limit_pool=limit_pool, fee_info=fee_info, position=index, legacy=False,
             provider_config=provider, credential_present=present,
+            pricing=pricing, unit_price=unit_price, currency=currency,
         ))
     if not any(c.enabled for c in candidates):
         raise ModelConfigError("No enabled model candidates are configured")

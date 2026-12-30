@@ -1,5 +1,7 @@
 # Vardnox 下一阶段需求与验收规格
 
+**后续需求**　[可靠交互与任务委派 P0–P3](delegation-product.zh-CN.md) 补充并收紧下文 R1–R6。下文状态矩阵仅对应原阶段。
+
 2026-12-29 · 需求文档（与 `next-development.zh-CN.md` 配套）· 实现状态见文末矩阵
 
 本文把下一阶段的六项任务写成可验证的需求。沿用 Codex CLI、单 worker、SQLite 与 Slack 入口；默认仍不开启执行、浏览器与任何付费调用。未授权部署或付费调用。

@@ -437,7 +437,7 @@ class MultiEndpointFallbackTests(NextTestBase):
         self.addCleanup(state.db.close)
         rows = state.db.execute("SELECT task_id,day,charged_at,attempt_no,outcome FROM call_attempts").fetchall()
         self.assertEqual([tuple(r) for r in rows], [(7, "2027-01-01", 123.0, 1, "legacy")])
-        self.assertEqual(state.db.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(state.db.execute("PRAGMA user_version").fetchone()[0], 6)
         # New attempts can be added for another task without touching the old row.
         task = state.enqueue("new", 1000.0)
         state.db.execute("UPDATE tasks SET status='running' WHERE id=?", (task,))
@@ -485,6 +485,13 @@ class SlackModelsBase(NextTestBase):
     def tick(self):
         self.run_once()
 
+    def deliver_all(self, limit=12):
+        for _ in range(limit):
+            before = self.web.chat_postMessage.call_count
+            self.bridge.deliver_one(self.state, self.web)
+            if self.web.chat_postMessage.call_count == before:
+                break
+
 
 class ApprovalTests(SlackModelsBase):
     def setUp(self):
@@ -504,7 +511,7 @@ class ApprovalTests(SlackModelsBase):
         row = self.state.status(task_id)
         self.assertEqual(row["status"], "awaiting_approval")
         self.web.chat_postMessage.reset_mock()
-        self.bridge.deliver_one(self.state, self.web)
+        self.deliver_all()
         prompt = self.web.chat_postMessage.call_args.kwargs["text"]
         return prompt
 
@@ -596,7 +603,7 @@ class ApprovalTests(SlackModelsBase):
         self.assertEqual(self.state.status(2)["status"], "queued")
         # Approval instruction is never queued as a task behind the paused one.
         self.web.chat_postMessage.return_value = {"ts": "200.100"}
-        self.bridge.deliver_one(self.state, self.web)
+        self.deliver_all()
         self.send("允许 #1", "EvApprove", ts="200.301", thread_ts="200.100")
         self.assertEqual(self.state.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 3)
         self.assertEqual(self.state.status(1)["status"], "queued")
@@ -631,7 +638,11 @@ class ApprovalTests(SlackModelsBase):
         self.assertEqual(self.state.status(1)["status"], "awaiting_approval")
         self.web.chat_postMessage.reset_mock()
         self.web.chat_postMessage.return_value = {"ts": "500.100", "channel": "D9"}
-        bridge.deliver_one(self.state, self.web)
+        for _ in range(6):
+            before = self.web.chat_postMessage.call_count
+            bridge.deliver_one(self.state, self.web)
+            if self.web.chat_postMessage.call_count == before:
+                break
         kwargs = self.web.chat_postMessage.call_args.kwargs
         self.assertEqual(kwargs["channel"], "U1")  # DM prompt to the authorised user
         self.assertIn("允许 #1", kwargs["text"])
@@ -717,7 +728,11 @@ class ConversationTests(NextTestBase):
         self.bridge.receive(self.socket, slack_event(event_id, text=text, **fields))
 
     def deliver(self):
-        self.bridge.deliver_one(self.state, self.web)
+        for _ in range(12):
+            before = self.web.chat_postMessage.call_count
+            self.bridge.deliver_one(self.state, self.web)
+            if self.web.chat_postMessage.call_count == before:
+                break
 
     def capture_prompt(self):
         return json.loads(self.capture.read_text())["prompt"]
@@ -895,7 +910,7 @@ class FallbackConversationTests(SlackModelsBase):
             {"pa": {"base_url": quota.base_url}, "pb": {"base_url": ok.base_url}})
         self.send("[ECHO] 第一轮事实：朱雀-3", "Ev1", ts="100.001")
         self.tick()
-        self.bridge.deliver_one(self.state, self.web)
+        self.deliver_all()
         self.assertEqual(self.state.status(1)["status"], "succeeded")
         # Allow A to be tried again for the second task.
         with self.state.write_transaction():
@@ -1240,6 +1255,7 @@ max_actions = {max_actions}
         capture = json.loads(self.web_capture.read_text())
         self.assertEqual(capture["tools"], ["search_web", "open_page", "web_action"])
         self.assertEqual(self.state.db.execute("SELECT used FROM policy_days").fetchone()[0], 1)
+        self.bridge.deliver_one(self.state, self.web)
         self.bridge.deliver_one(self.state, self.web)
         reply = self.web.chat_postMessage.call_args.kwargs["text"]
         self.assertIn("来源 1：https://", reply)

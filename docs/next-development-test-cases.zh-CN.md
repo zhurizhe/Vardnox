@@ -1,5 +1,7 @@
 # Vardnox · R1–R6 测试用例与联合验收
 
+新增 [P0–P3 验收用例与回归选择](delegation-tests.zh-CN.md) 单独编号，以下历史结果不计入新用例。
+
 本版设计的实际执行结果与未覆盖范围见[90 组离线复测记录](next-development-automation.zh-CN.md)。
 
 2026-12-29 · 设计版 2 · 按已批准的受限工具边界修订 R2-09、R5-04、R5-14，保留 90 组编号。历史结果仅用于选择反例。按[需求规格 §1–8](requirements-next.zh-CN.md)、[开发任务](next-development.zh-CN.md)、[Slack 产品约定](slack.zh-CN.md)和[失败策略](failure-policy.zh-CN.md)判定。与旧版单页行为有关时沿用[受限浏览计划 §5](slack-browser-plan.zh-CN.md)。本设计不改变需求、部署或外部调用授权。

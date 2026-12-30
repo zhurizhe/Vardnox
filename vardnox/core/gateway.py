@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import time
 from contextlib import closing
@@ -75,6 +76,7 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     queue.add_argument("task")
     queue.add_argument("--delay", type=int, default=0, help="seconds before eligible")
     commands.add_parser("status").add_argument("id", type=int, nargs="?")
+    commands.add_parser("health", help="read-only runtime status without a model or worker")
     commands.add_parser("cancel").add_argument("id", type=int)
     slack = commands.add_parser("slack", help="manage the optional Slack DM bridge")
     slack_actions = slack.add_subparsers(dest="slack_command", required=True)
@@ -118,6 +120,39 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     service_actions.add_parser("install", help="install and start the user service")
     service_actions.add_parser("status", help="show service state")
     service_actions.add_parser("uninstall", help="stop and remove the user service")
+    delegate = commands.add_parser("delegate", help="submit a local delegation goal")
+    delegate.add_argument("goal")
+    delegate.add_argument("--input", action="append", default=[], metavar="NAME=PATH")
+    delegate.add_argument("--plan-only", action="store_true")
+    delegate.add_argument("--plan-file", metavar="PATH")
+    delegate.add_argument("--saved-plan", type=int)
+    delegate.add_argument("--window-start", type=float)
+    delegate.add_argument("--window-end", type=float)
+    delegate.add_argument("--data-class", choices=["personal", "public"], default="personal")
+    delegate.add_argument("--request-id")
+    delegate.add_argument("--max-steps", type=int)
+    delegate.add_argument("--max-revisions", type=int)
+    delegate.add_argument("--max-model-calls", type=int)
+    delegate.add_argument("--max-requests", type=int)
+    delegate.add_argument("--max-bytes", type=int)
+    delegate.add_argument("--max-items", type=int)
+    delegate.add_argument("--max-amount", type=int)
+    delegate.add_argument("--timeout", type=int, dest="total_timeout")
+    runs = commands.add_parser("run", help="inspect delegation runs")
+    run_actions = runs.add_subparsers(dest="run_command", required=True)
+    run_show = run_actions.add_parser("show")
+    run_show.add_argument("id", type=int)
+    plans = commands.add_parser("plan", help="saved delegation plans")
+    plan_actions = plans.add_subparsers(dest="plan_command", required=True)
+    plan_actions.add_parser("list")
+    plan_save = plan_actions.add_parser("save")
+    plan_save.add_argument("run_id", type=int)
+    plan_save.add_argument("--name")
+    rules = commands.add_parser("rule", help="manage delegation periodic rules")
+    rule_actions = rules.add_subparsers(dest="rule_command", required=True)
+    rule_actions.add_parser("list")
+    for action in ("pause", "resume", "remove"):
+        rule_actions.add_parser(action).add_argument("id", type=int)
     worker = commands.add_parser("work", help="run the foreground worker")
     worker.add_argument("--execute", action="store_true", required=True,
                         help="allow real harness calls, which can consume quota")
@@ -170,9 +205,39 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
         print("For startup without an active login session: loginctl enable-linger $USER")
         return
 
-    # `status` is a read-only view: opening an existing home must not upgrade it.
-    state = State(home, migrate=args.command != "status")
+    # `status` and `health` are read-only views: opening an existing home must
+    # not upgrade it.
+    state = State(home, migrate=args.command not in ("status", "health"))
     with closing(state.db):
+        if args.command == "health":
+            from . import service_state
+            now = time.time()
+            try:
+                config = read_config(home)
+            except (OSError, ValueError):
+                config = {}
+            try:
+                policy = state.policy.snapshot(now)
+            except Exception:
+                policy = None
+            try:
+                counts = {row["status"]: row["count"] for row in state.db.execute(
+                    "SELECT status,count(*) AS count FROM tasks GROUP BY status")}
+            except Exception:
+                counts = {}
+            try:
+                unconfirmed = state.db.execute(
+                    "SELECT count(*) FROM deliveries WHERE state IN ('unconfirmed','failed')"
+                ).fetchone()[0]
+            except Exception:
+                unconfirmed = None
+            print(json.dumps({
+                "worker": service_state.worker_snapshot(state.db, now),
+                "bridge": service_state.bridge_snapshot(state.db, now),
+                "execution_enabled": config.get("execution_enabled") is True,
+                "tasks": counts, "policy": policy, "unconfirmed_deliveries": unconfirmed,
+            }, ensure_ascii=False, indent=2))
+            return
         if args.command == "policy":
             if args.policy_command == "events":
                 if args.after < 0 or not 1 <= args.limit <= 1000:
@@ -256,5 +321,126 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
                 row = state.db.execute("SELECT status FROM approvals WHERE id=?",
                                        (approval["id"],)).fetchone()
                 print(json.dumps({"task_id": args.task_id, "approval": row["status"]}))
+        elif args.command == "delegate":
+            from . import delegation
+            config = read_config(home)
+            try:
+                dcfg = delegation.load_delegation_config(config, home)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from None
+            if not dcfg.enabled:
+                raise ValueError("Delegation disabled. Enable [delegation] in config.toml")
+            goal_text, inline_inputs = delegation.parse_input_lines(args.goal)
+            inputs = dict(inline_inputs)
+            for item in args.input:
+                name, sep, value = item.partition("=")
+                if not sep or not name.strip() or not value.strip():
+                    parser.error("--input must be NAME=PATH")
+                inputs[name.strip()] = value.strip()
+            intent = "execute"
+            periodic = None
+            explicit_plan = None
+            if args.saved_plan is not None:
+                intent = "execute"
+            elif args.plan_file:
+                try:
+                    explicit_plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    parser.error("--plan-file must contain valid JSON")
+            elif args.plan_only:
+                intent = "plan_only"
+            else:
+                classified = delegation.classify_intent(goal_text, direct=True, enabled=True)
+                candidate = classified["intent"] if classified else "execute"
+                if candidate in ("quoted", "discussion", "negated"):
+                    print(json.dumps({"intent": candidate, "created": False},
+                                     ensure_ascii=False))
+                    return
+                if candidate == "periodic":
+                    intent = "periodic"
+                    try:
+                        periodic = delegation.parse_periodic(goal_text, "UTC")
+                    except delegation.DelegationError as exc:
+                        raise ValueError(f"Periodic goal invalid: {exc.code}") from None
+                elif candidate == "plan_only" or args.plan_only:
+                    intent = "plan_only"
+            if intent == "execute" and not args.plan_only and args.saved_plan is None \
+                    and explicit_plan is None and not inputs and re.search(
+                        r"(两份|日程|文件|表格|附件|文档|清单|数据源|材料)", goal_text):
+                intent = "needs_input"
+            overrides = {
+                "max_steps": args.max_steps, "max_revisions": args.max_revisions,
+                "max_model_calls": args.max_model_calls, "max_requests": args.max_requests,
+                "max_bytes": args.max_bytes, "max_items": args.max_items,
+                "max_amount": args.max_amount, "total_timeout_seconds": args.total_timeout,
+            }
+            owner = "local"
+            try:
+                from ..slack import load_slack_config
+                slack_cfg = load_slack_config(config)
+            except ValueError:
+                slack_cfg = None
+            if slack_cfg is not None:
+                owner = slack_cfg.user_id
+            result = delegation.submit_goal(
+                state, config, home, owner=owner, binding="local", channel=None,
+                thread_ts=None, request_text=args.goal, goal_text=goal_text or args.goal,
+                intent=intent, inputs=inputs, data_class=args.data_class,
+                request_id=args.request_id, window_start=args.window_start,
+                window_end=args.window_end, saved_plan_id=args.saved_plan,
+                explicit_plan=explicit_plan, plan_only=args.plan_only,
+                limits_overrides=overrides, now=time.time())
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.command == "run":
+            from . import delegation
+            row = state.db.execute("SELECT * FROM runs WHERE id=?", (args.id,)).fetchone()
+            if row is None:
+                raise ValueError("Unknown run")
+            run = dict(row)
+            plan = state.db.execute("""SELECT revision,plan,status FROM plans
+                WHERE goal_id=? ORDER BY revision DESC LIMIT 1""", (run["goal_id"],)).fetchone()
+            steps = [dict(r) for r in state.db.execute(
+                "SELECT * FROM run_steps WHERE run_id=? ORDER BY id", (args.id,))]
+            adjustments = [dict(r) for r in state.db.execute(
+                "SELECT * FROM run_adjustments WHERE run_id=? ORDER BY id", (args.id,))]
+            requests = [dict(r) for r in state.db.execute(
+                "SELECT request_id,candidate_alias,model,phase,status,error_code,reserved_amount,settled_amount FROM transport_requests WHERE run_id=? ORDER BY id",
+                (args.id,))]
+            result = json.loads(run["result"]) if run["result"] else None
+            print(json.dumps({
+                "run": {k: run[k] for k in ("id", "goal_id", "status", "goal_text",
+                                            "plan_revision", "window_start", "window_end",
+                                            "error_code", "created", "updated")},
+                "plan": json.loads(plan["plan"]) if plan else None,
+                "steps": steps, "adjustments": adjustments, "requests": requests,
+                "result": result,
+            }, ensure_ascii=False, indent=2))
+        elif args.command == "plan":
+            from . import delegation
+            if args.plan_command == "list":
+                rows = state.db.execute("""SELECT id,owner,name,goal_text,params,version,
+                    created,updated FROM saved_plans ORDER BY id DESC LIMIT 50""")
+                print(json.dumps([dict(row) for row in rows], ensure_ascii=False, indent=2))
+            else:
+                owner = "local"
+                try:
+                    from ..slack import load_slack_config
+                    slack_cfg = load_slack_config(read_config(home))
+                except ValueError:
+                    slack_cfg = None
+                if slack_cfg is not None:
+                    owner = slack_cfg.user_id
+                print(json.dumps(delegation.save_run_as_plan(
+                    state, args.run_id, owner, args.name), ensure_ascii=False, indent=2))
+        elif args.command == "rule":
+            from . import delegation
+            if args.rule_command == "list":
+                rows = state.db.execute("""SELECT id,owner,binding,saved_plan_id,goal_text,
+                    timezone,kind,spec,enabled,notify_conditions,version,next_due,last_window
+                    FROM delegation_rules ORDER BY id""")
+                print(json.dumps([dict(row) for row in rows], ensure_ascii=False, indent=2))
+            else:
+                print(json.dumps(delegation.rule_action(state, args.id, args.rule_command),
+                                 ensure_ascii=False, indent=2))
         elif args.command == "work":
             work(home, state, load_harness, once=args.once)

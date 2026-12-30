@@ -1,5 +1,7 @@
 # Vardnox 下一阶段开发任务
 
+**2026-12-30 起**　新阶段见[产品需求](delegation-product.zh-CN.md)、[技术设计](delegation-design.zh-CN.md)与[验收用例](delegation-tests.zh-CN.md)。下文保留原六项任务的开发背景。
+
 2026-12-29 · 任务定义与实现状态 · 全部离线实现并通过离线测试；未授权部署、真实公网验收或付费调用。需求规格见[下一阶段需求与验收规格](requirements-next.zh-CN.md)，验证边界见[验证记录](next-development-validation.zh-CN.md)。
 
 本轮目标是让用户在 Slack 连续追问，按需搜索、跨站查证和操作公开页面。模型接口遇到额度不足或 HTTP 429 时按顺序切换。**浏览器禁止登录。收费兜底必须先取得用户明确同意。**

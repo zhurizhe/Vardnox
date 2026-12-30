@@ -1,6 +1,7 @@
 """R1. Verify prompts at the worker boundary, including legitimate rebindings."""
 import re
 import secrets
+import time
 import unittest
 
 from acceptance_support import Instance
@@ -51,7 +52,9 @@ class ConversationAcceptance(unittest.TestCase):
         self.assertIn("NEW_MAIN", f.prompt)
         self.assertEqual(memory.read_bytes(), before)
         self.assertEqual(f.state.status(1)["task"], "OLD_MAIN")
-        self.assertEqual((len(f.posts), f.used), (4, 3))
+        # Each accepted message has an independent receipt plus its reply;
+        # reset commands only send their control reply.
+        self.assertEqual((len(f.posts), f.used), (7, 3))
 
     def test_r1_04_thread_reset(self):
         for channel, prior in [("D1", True), ("D1", False), ("C1", True)]:
@@ -159,7 +162,7 @@ class ConversationAcceptance(unittest.TestCase):
         f.send("THIRD_MARK")
 
         def rate_after_delivery():
-            f.deliver()
+            f.bridge.deliver_one(f.state, f)
             return TaskFailure("rate_limit", "limited")
 
         f.tick(rate_after_delivery)
@@ -201,13 +204,21 @@ class ConversationAcceptance(unittest.TestCase):
                 for i in range(1, 4):
                     f.send(f"MARK_{i}")
                 f.tick("ONE")
-                f.state.db.execute("UPDATE slack_messages SET delivery=? WHERE task_id=1", (status,))
+                if status in ("sending", "unconfirmed"):
+                    # The terminal delivery for task 1 is stuck; it is never
+                    # confirmed and therefore cannot enter later history.
+                    f.bridge._ensure_terminal(f.state, time.time())
+                    f.state.db.execute(
+                        "UPDATE deliveries SET state=? WHERE task_id=1 AND category='terminal'",
+                        (status,))
+                    f.state.db.execute(
+                        "UPDATE slack_messages SET delivery=? WHERE task_id=1", (status,))
                 f.tick("TWO")
                 self.assertNotIn("ONE", f.prompt)
                 self.assertNotIn("MARK_3", f.prompt)
                 self.assertIn("上下文可能不完整", f.prompt)
                 f.restart()
-                f.deliver(2)
+                f.deliver()
                 f.tick()
                 confirmed = status in ("pending", "waiting")
                 self.assertEqual("ONE" in f.prompt, confirmed)

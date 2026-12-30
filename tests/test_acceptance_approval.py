@@ -65,7 +65,7 @@ class Approvals(unittest.TestCase):
                 f.restart()
                 for _ in range(4):
                     f.tick()
-                    f.deliver(3)
+                    f.deliver(10)
                 actual = [c[1].split("## Task\n")[-1] for c in f.calls[2:]]
                 self.assertEqual(actual, (["first"] if decision == "允许" else []) + ["second", "third"])
                 self.assertIn("second", f.prompt)
@@ -162,7 +162,8 @@ class Approvals(unittest.TestCase):
                         f.deliver()
                     f.tick(TaskFailure("quota", "empty"))
                     f.deliver(3)
-                    thread = "200.000002" if receipt else "200.000001"
+                    # The receipt is always sent before the approval prompt.
+                    thread = "200.000002"
                     if decision == "expiry":
                         f.clock.return_value += 601
                     f.send(("允许" if decision == "expiry" else decision) + " #1", thread=thread)

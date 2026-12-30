@@ -7,6 +7,7 @@ web results and their sources, never private chat, profile or memory.
 """
 
 from dataclasses import dataclass
+import hashlib
 import json
 import sqlite3
 
@@ -133,9 +134,30 @@ def build_history(state, task_id: int, *, public_only: bool = False,
     if public_only:
         ordered = [row for row in ordered if row["kind"] == "browser"]
 
-    # A successful turn whose delivery is not confirmed leaves a visible gap.
-    gap_count = sum(1 for row in ordered if row["delivery"] != "sent")
-    delivered = [row for row in ordered if row["delivery"] == "sent"]
+    # A successful turn is usable only when its complete body was actually
+    # displayed and confirmed. Status-only, truncated, unconfirmed or legacy
+    # turns are omitted as a whole and reported as a gap.
+    deliveries = _has_table(db, "deliveries")
+    gap_count = 0
+    delivered = []
+    for row in ordered:
+        confirmed = row["delivery"] == "sent"
+        if confirmed and deliveries:
+            try:
+                terminal = db.execute("""SELECT state,display_kind,body_version FROM deliveries
+                    WHERE task_id=? AND category='terminal' ORDER BY version DESC, id DESC
+                    LIMIT 1""", (row["task_id"],)).fetchone()
+            except sqlite3.OperationalError:
+                terminal = None
+            if terminal is not None:
+                digest = hashlib.sha256((row["result"] or "").encode("utf-8")).hexdigest()[:16]
+                confirmed = (terminal["state"] == "sent"
+                             and terminal["display_kind"] == "full"
+                             and terminal["body_version"] == digest)
+        if confirmed:
+            delivered.append(row)
+        else:
+            gap_count += 1
 
     blocks = []
     for row in delivered:

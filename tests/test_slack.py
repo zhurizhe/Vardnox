@@ -52,6 +52,7 @@ class SlackTests(unittest.TestCase):
         self.bridge = slack.Bridge(self.home, self.config, "B1")
         self.socket = Mock()
         self.web = Mock()
+        self.web.chat_postMessage.return_value = {"ok": True, "ts": "200.000001", "channel": "D1"}
 
     def call(self, *args):
         with redirect_stdout(io.StringIO()) as output:
@@ -152,14 +153,16 @@ class SlackTests(unittest.TestCase):
         self.state.claim(time.time())
         self.state.finish(1, "succeeded", result="SENSITIVE PERSONAL CONTEXT")
         bridge.deliver_one(self.state, self.web)
+        bridge.deliver_one(self.state, self.web)
         self.assertNotIn("SENSITIVE", self.web.chat_postMessage.call_args.kwargs["text"])
         self.assertEqual(self.delivery(), "sent")
         bridge.receive(self.socket, self.mention("EvCh2"))
         self.state.cancel(2)
         self.path.write_text(CONFIG)
+        before = self.web.chat_postMessage.call_count
         slack.Bridge(self.home, slack.load_slack_config(read_config(self.home)), "B1",
                      bot_user_id="U9").deliver_one(self.state, self.web)
-        self.web.chat_postMessage.assert_called_once()
+        self.assertEqual(self.web.chat_postMessage.call_count, before)
         self.assertEqual(self.delivery(), "pending")
 
     def test_channel_results_explicit_opt_in_and_thread_reply(self):
@@ -167,6 +170,7 @@ class SlackTests(unittest.TestCase):
         bridge.receive(self.socket, self.mention(channel="G1", thread_ts="98.001"))
         self.state.claim(time.time())
         self.state.finish(1, "succeeded", result="explicit channel result")
+        bridge.deliver_one(self.state, self.web)
         bridge.deliver_one(self.state, self.web)
         self.assertEqual(self.web.chat_postMessage.call_args.kwargs["text"],
                          "Task #1 · succeeded\nexplicit channel result")
@@ -255,12 +259,15 @@ daily_call_limit = 1
         self.assertEqual(self.state.db.execute("SELECT count(*) FROM call_attempts").fetchone()[0], 1)
         restarted = slack.Bridge(self.home, self.config, "B1")
         restarted.deliver_one(self.state, self.web)
+        self.assertEqual(self.web.chat_postMessage.call_args.kwargs["text"],
+                         "Task #2 · 已入队（queued）\n已入队，等待执行。")
+        self.assertEqual(self.web.chat_postMessage.call_args.kwargs["thread_ts"], "100.001")
+        restarted.deliver_one(self.state, self.web)
         self.web.chat_postMessage.assert_called_with(
             channel="D1", thread_ts="90.123", text="Task #1 · succeeded\n结果 <@U2> <!here>",
             mrkdwn=False, parse="none", unfurl_links=False, unfurl_media=False)
         restarted.deliver_one(self.state, self.web)
         self.assertEqual(self.web.chat_postMessage.call_count, 3)
-        self.assertEqual(self.web.chat_postMessage.call_args.kwargs["thread_ts"], "100.001")
         self.assertEqual(json.loads(self.call("slack", "status"))[1]["delivery"], "sent")
 
     def test_only_bound_slack_jobs_can_be_delivered_and_config_change_stops_io(self):
@@ -282,7 +289,8 @@ daily_call_limit = 1
         self.web.chat_postMessage.assert_not_called()
         self.path.write_text(CONFIG)
         self.bridge.deliver_one(self.state, self.web)
-        self.web.chat_postMessage.assert_called_once()
+        self.bridge.deliver_one(self.state, self.web)
+        self.assertEqual(self.web.chat_postMessage.call_count, 2)
         self.assertEqual(self.web.chat_postMessage.call_args.kwargs["text"], "Task #2 · cancelled")
 
     def test_failure_diagnostics_stay_local_and_long_reply_is_bounded(self):
@@ -290,6 +298,7 @@ daily_call_limit = 1
             self.bridge.receive(self.socket, request(f"Ev{i}"))
             self.state.claim(time.time())
             self.state.finish(i, status, error="secret details", result="x" * 5000)
+            self.bridge.deliver_one(self.state, self.web)
             self.bridge.deliver_one(self.state, self.web)
             text = self.web.chat_postMessage.call_args.kwargs["text"]
             self.assertIn(status, text)
@@ -309,15 +318,28 @@ daily_call_limit = 1
         self.web.chat_postMessage.side_effect = limited
         self.assertEqual(self.bridge.deliver_one(self.state, self.web), 12)
         self.assertEqual(self.delivery(), "pending")
+        # The 429 reschedules the receipt; nothing is sent before the delay.
+        self.bridge.deliver_one(self.state, self.web)
+        self.assertEqual(self.web.chat_postMessage.call_count, 1)
+        self.state.db.execute("UPDATE deliveries SET not_before=0 WHERE category='receipt'")
+        self.state.db.execute("DELETE FROM delivery_channels")
         self.web.chat_postMessage.side_effect = TimeoutError("private")
         with redirect_stderr(io.StringIO()) as errors:
             self.bridge.deliver_one(self.state, self.web)
         self.assertNotIn("private", errors.getvalue())
         self.assertEqual(self.delivery(), "unconfirmed")
         self.web.chat_postMessage.reset_mock()
+        self.web.chat_postMessage.side_effect = None
         slack._prepare(self.state)
+        # The uncertain receipt is never resent; the terminal reply still goes
+        # out once and explicitly notes the receipt gap.
         self.bridge.deliver_one(self.state, self.web)
-        self.web.chat_postMessage.assert_not_called()
+        self.web.chat_postMessage.assert_called_once()
+        text = self.web.chat_postMessage.call_args.kwargs["text"]
+        self.assertIn("回执缺口", text)
+        self.assertEqual(self.delivery(), "sent")
+        self.bridge.deliver_one(self.state, self.web)
+        self.assertEqual(self.web.chat_postMessage.call_count, 1)
         self.assertEqual(self.state.status(1)["status"], "cancelled")
 
     def test_crash_during_send_is_not_replayed(self):
@@ -328,9 +350,13 @@ daily_call_limit = 1
             self.bridge.deliver_one(self.state, self.web)
         self.assertEqual(self.delivery(), "sending")
         slack._prepare(self.state)
+        self.web.chat_postMessage.side_effect = None
         self.bridge.deliver_one(self.state, self.web)
-        self.assertEqual(self.delivery(), "unconfirmed")
-        self.web.chat_postMessage.assert_called_once()
+        self.assertEqual(self.delivery(), "sent")
+        # One crashed receipt attempt, then the terminal reply; never a resend
+        # of the uncertain receipt itself.
+        self.assertEqual(self.web.chat_postMessage.call_count, 2)
+        self.assertIn("回执缺口", self.web.chat_postMessage.call_args.kwargs["text"])
 
     @unittest.skipUnless(importlib.util.find_spec("slack_sdk") and importlib.util.find_spec("websocket"), "optional Slack extra not installed")
     def test_real_sdk_offline_event_ack_and_web_request(self):

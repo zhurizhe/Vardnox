@@ -121,7 +121,9 @@ class Instance:
                                  req_args={}, data=data, headers={}, status_code=200)
         return data
 
-    def deliver(self, count=1):
+    def deliver(self, count=10):
+        # Process pending outbox rows (including uncertain sends that do not
+        # add a post). Ten rounds cover receipt, progress, terminal, reconcile.
         for _ in range(count):
             self.bridge.deliver_one(self.state, self)
 
@@ -155,9 +157,11 @@ class Instance:
         if self.state.status(1)["status"] != "awaiting_approval" or self.aliases != ["A"]:
             raise AssertionError("Unexpected execution before approval")
         self.deliver()
-        if len(self.posts) != 1 or "允许 #1" not in self.posts[0]["text"]:
+        prompts = [p for p in self.posts if "允许 #1" in p["text"]]
+        if len(prompts) != 1:
             raise AssertionError("No approval prompt")
-        return "200.000001"
+        row = self.state.db.execute("SELECT message_ts FROM approvals WHERE task_id=1").fetchone()
+        return row["message_ts"]
 
     def command(self, *args):
         out = io.StringIO()

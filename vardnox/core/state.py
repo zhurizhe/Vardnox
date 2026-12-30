@@ -10,6 +10,8 @@ from .errors import HINTS
 from .policy import Policy
 from .schedule import advance_due, initial_due
 
+CURRENT_SCHEMA = 6
+
 
 class State:
     def __init__(self, home: Path, *, migrate: bool = True):
@@ -17,17 +19,32 @@ class State:
         self.db.row_factory = sqlite3.Row
         self.policy = Policy(self.db)
         self.approval_timeout = 600
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version > CURRENT_SCHEMA:
+            raise RuntimeError("Database schema is newer than this program; upgrade Vardnox or restore a backup")
         # Read-only entry points open an existing home without upgrading it;
         # they must never rewrite a migrated database just to show status.
-        if migrate and self.db.execute("PRAGMA user_version").fetchone()[0] < 3:
+        if migrate and version < CURRENT_SCHEMA:
             # Two CLI processes may open an old home at the same time.
             with self.write_transaction():
-                if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                version = self.db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
                     self._initialize_schema()
-                if self.db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                    version = 1
+                if version == 1:
                     self.policy.migrate()
-                if self.db.execute("PRAGMA user_version").fetchone()[0] < 3:
+                    version = 2
+                if version < 3:
                     self._migrate_v3()
+                    version = 3
+                if version < 4:
+                    self._migrate_v4()
+                    version = 4
+                if version < 5:
+                    self._migrate_v5()
+                    version = 5
+                if version < 6:
+                    self._migrate_v6()
 
     @contextmanager
     def write_transaction(self):
@@ -123,6 +140,164 @@ class State:
             fresh INTEGER NOT NULL DEFAULT 0
         )""")
         db.execute("PRAGMA user_version=3")
+
+    def _migrate_v4(self) -> None:
+        """Service state, durable delivery outbox and read-only query records."""
+        db = self.db
+        db.execute("""CREATE TABLE IF NOT EXISTS service_status (
+            role TEXT PRIMARY KEY, generation TEXT NOT NULL, pid INTEGER,
+            started REAL NOT NULL, heartbeat REAL NOT NULL,
+            state TEXT NOT NULL DEFAULT 'running',
+            current_task INTEGER, task_started REAL, task_deadline REAL,
+            progress TEXT, progress_changed REAL,
+            connection TEXT, reason TEXT, updated REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER, event_id TEXT,
+            app_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT NOT NULL,
+            bot_id TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT,
+            category TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+            state TEXT NOT NULL DEFAULT 'pending', not_before REAL NOT NULL DEFAULT 0,
+            remote_ts TEXT, reason TEXT, display_kind TEXT, body_version TEXT,
+            payload TEXT, created REAL NOT NULL, updated REAL NOT NULL
+        )""")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS delivery_key ON deliveries(
+            app_id, team_id, user_id, bot_id, COALESCE(event_id,''),
+            COALESCE(task_id,0), category, version)""")
+        db.execute("""CREATE INDEX IF NOT EXISTS delivery_pending
+            ON deliveries(state, not_before, id)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS delivery_channels (
+            channel TEXT PRIMARY KEY, until REAL NOT NULL, reason TEXT, updated REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS slack_queries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
+            app_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT NOT NULL,
+            bot_id TEXT NOT NULL, channel TEXT NOT NULL, query TEXT NOT NULL,
+            task_id INTEGER, response TEXT NOT NULL, created REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS delivery_alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, delivery_id INTEGER,
+            reason TEXT NOT NULL, created REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS runtime_notices (
+            kind TEXT NOT NULL, generation TEXT NOT NULL, subject TEXT NOT NULL,
+            created REAL NOT NULL, PRIMARY KEY(kind, generation, subject)
+        )""")
+        db.execute("PRAGMA user_version=4")
+
+    def _migrate_v5(self) -> None:
+        """Delegation goals, plan versions, runs/steps, saved plans and rules."""
+        db = self.db
+        task_columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
+        if "run_id" not in task_columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN run_id INTEGER")
+        db.execute("""CREATE TABLE IF NOT EXISTS goals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, binding TEXT NOT NULL,
+            channel TEXT, thread_ts TEXT, event_id TEXT, request_text TEXT NOT NULL,
+            goal_text TEXT NOT NULL, intent TEXT NOT NULL, status TEXT NOT NULL,
+            inputs TEXT, constraints TEXT, saved_plan_id INTEGER, rule_id INTEGER,
+            created REAL NOT NULL, updated REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id INTEGER NOT NULL,
+            revision INTEGER NOT NULL, plan TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active', reason TEXT, budget_impact TEXT,
+            created REAL NOT NULL, UNIQUE(goal_id, revision)
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER UNIQUE, goal_id INTEGER,
+            saved_plan_id INTEGER, rule_id INTEGER, owner TEXT NOT NULL, binding TEXT NOT NULL,
+            business_key TEXT UNIQUE NOT NULL, goal_text TEXT NOT NULL,
+            plan_revision INTEGER, status TEXT NOT NULL DEFAULT 'queued',
+            window_start REAL, window_end REAL, trigger_kind TEXT, trigger_ref TEXT,
+            rule_version INTEGER,
+            limits TEXT NOT NULL, used TEXT NOT NULL, deadline REAL,
+            result TEXT, error_code TEXT, created REAL NOT NULL, updated REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS run_steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL,
+            step_id TEXT NOT NULL, cap TEXT NOT NULL, input TEXT, depends TEXT,
+            status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at REAL, deadline REAL, result TEXT, error_code TEXT,
+            effect TEXT, started REAL, finished REAL, UNIQUE(run_id, step_id)
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS run_adjustments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL,
+            revision INTEGER NOT NULL, reason TEXT NOT NULL, facts TEXT,
+            budget_impact TEXT, created REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS triggers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, event_id TEXT,
+            goal_id INTEGER, run_id INTEGER, binding TEXT NOT NULL, owner TEXT NOT NULL,
+            channel TEXT, thread_ts TEXT, kind TEXT NOT NULL, created REAL NOT NULL,
+            UNIQUE(event_id, binding)
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS saved_plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, name TEXT,
+            goal_text TEXT NOT NULL, plan TEXT NOT NULL, params TEXT,
+            version INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL, updated REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS delegation_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, binding TEXT NOT NULL,
+            saved_plan_id INTEGER, goal_text TEXT NOT NULL, plan TEXT,
+            timezone TEXT NOT NULL, kind TEXT NOT NULL, spec TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1, notify_conditions TEXT, limits TEXT,
+            inputs TEXT, version INTEGER NOT NULL DEFAULT 1, next_due REAL, last_window TEXT,
+            watermark TEXT, created REAL NOT NULL, updated REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS run_baselines (
+            key TEXT PRIMARY KEY, snapshot TEXT, window_start REAL, window_end REAL,
+            updated REAL NOT NULL
+        )""")
+        db.execute("PRAGMA user_version=5")
+
+    def _migrate_v6(self) -> None:
+        """Provider quota pools, per-request accounting and delegation approvals."""
+        db = self.db
+        db.execute("""CREATE TABLE IF NOT EXISTS quota_pools (
+            pool_key TEXT PRIMARY KEY,
+            window_seconds INTEGER NOT NULL DEFAULT 86400,
+            max_requests INTEGER, max_amount INTEGER,
+            used_requests INTEGER NOT NULL DEFAULT 0,
+            reserved_requests INTEGER NOT NULL DEFAULT 0,
+            used_amount INTEGER NOT NULL DEFAULT 0,
+            reserved_amount INTEGER NOT NULL DEFAULT 0,
+            window_start REAL, reset_at REAL,
+            balance_amount INTEGER, balance_unit TEXT, balance_source TEXT,
+            sampled_at REAL, balance_expires_at REAL,
+            cooldown_until REAL, cooldown_reason TEXT,
+            updated REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS transport_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id TEXT UNIQUE NOT NULL,
+            task_id INTEGER, run_id INTEGER, step_id TEXT, attempt_id INTEGER,
+            candidate_alias TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+            pool_key TEXT NOT NULL DEFAULT '', wire_api TEXT NOT NULL, stream INTEGER NOT NULL DEFAULT 0,
+            idempotency_key TEXT NOT NULL,
+            phase TEXT NOT NULL, status TEXT, error_code TEXT,
+            reserved_amount INTEGER NOT NULL DEFAULT 0,
+            settled_amount INTEGER NOT NULL DEFAULT 0,
+            currency TEXT, response_id TEXT, provider_receipt TEXT,
+            approval_id INTEGER,
+            created REAL NOT NULL, updated REAL NOT NULL
+        )""")
+        db.execute("""CREATE INDEX IF NOT EXISTS transport_task
+            ON transport_requests(task_id, id)""")
+        db.execute("""CREATE INDEX IF NOT EXISTS transport_run
+            ON transport_requests(run_id, step_id)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS quota_alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, pool_key TEXT, request_id TEXT,
+            reason TEXT NOT NULL, created REAL NOT NULL
+        )""")
+        approval_columns = {row["name"] for row in db.execute("PRAGMA table_info(approvals)")}
+        for name, declaration in (
+                ("run_id", "INTEGER"), ("step_id", "TEXT"), ("plan_revision", "INTEGER"),
+                ("input_digest", "TEXT"), ("amount_cap", "INTEGER"), ("currency", "TEXT")):
+            if name not in approval_columns:
+                db.execute(f"ALTER TABLE approvals ADD COLUMN {name} {declaration}")
+        db.execute("PRAGMA user_version=6")
 
     def enqueue(self, task: str, due: float) -> int:
         if not task.strip():
@@ -223,7 +398,7 @@ class State:
                             SELECT 1 FROM tasks p WHERE p.conv_key=t.conv_key
                               AND p.status='awaiting_approval' AND p.id<t.id))
                       ORDER BY t.due,t.id LIMIT 1)
-            RETURNING id, task, conv_key, data_class
+            RETURNING id, task, conv_key, data_class, run_id
         """, (now, now)).fetchone()
 
     def browser_binding(self, task_id: int, config: dict):
@@ -369,7 +544,8 @@ class State:
             return []  # Pre-v3 home opened read-only: no multi-attempt ledger yet.
 
     def pause_for_approval(self, task_id: int, *, candidate, reason: str, context_scope: str,
-                           now: float) -> int:
+                           now: float, run_id=None, step_id=None, plan_revision=None,
+                           input_digest=None, amount_cap=None, currency=None) -> int:
         """Move a running task to awaiting_approval and record one pending request."""
         with self.write_transaction():
             try:
@@ -385,11 +561,13 @@ class State:
                 app_id = team_id = bot_id = None
             cur = self.db.execute("""INSERT INTO approvals
                 (task_id,channel,thread_ts,user_id,app_id,team_id,bot_id,candidate_alias,
-                 candidate_model,candidate_fingerprint,reason,context_scope,fee_info,created_at,expires_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                 candidate_model,candidate_fingerprint,reason,context_scope,fee_info,created_at,expires_at,
+                 run_id,step_id,plan_revision,input_digest,amount_cap,currency)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                     task_id, channel, thread_ts, user_id, app_id, team_id, bot_id,
                     candidate.alias, candidate.model, candidate.fingerprint(), reason, context_scope,
-                    candidate.fee_info or "费用未知", now, now + self.approval_timeout))
+                    candidate.fee_info or "费用未知", now, now + self.approval_timeout,
+                    run_id, step_id, plan_revision, input_digest, amount_cap, currency))
             self.db.execute("""UPDATE tasks SET status='awaiting_approval', started=NULL
                 WHERE id=? AND status='running'""", (task_id,))
             return cur.lastrowid

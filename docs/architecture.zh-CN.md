@@ -1,5 +1,7 @@
 # Vardnox 架构与交接
 
+本文描述已有架构。入口投递、任务定义、协议与额度、发布对账的变更见 [P0–P3 技术设计](delegation-design.zh-CN.md)，离线实现与验证边界见[验证记录](delegation-validation.zh-CN.md)。
+
 沿用仓库名称 Vardnox。原讨论中的 Dot 指一个用户自托管的个人 AI 实例。
 每个实例只运行一种 Harness。`editions.load_harness` 根据实例配置加载指定适配器。
 没有 `[models]` 时保持旧行为：用户通过 Harness 原生配置选择模型、凭据、工具和 MCP。

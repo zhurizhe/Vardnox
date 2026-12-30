@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
+from . import service_state
 from .browser import load_browser_config
 from .conversation import build_history, load_conversation_config
 from .errors import PageUnavailable, TaskFailure
@@ -413,6 +414,7 @@ def _prepare_attempt(home, state, job, timeout, *, config, restricted, web, brow
             if not state.consume_approval(approval["id"], now):
                 raise RuntimeError("Paid approval was already consumed")
         state.db.execute("UPDATE tasks SET status='running' WHERE id=?", (task_id,))
+        service_state.update_progress(state.db, task_id, "执行中 · 已开始模型调用", now=now)
         call_timeout = max(1, int(min(timeout, remaining)))
         if web:
             task_binding = {"mode": "public_web", "query": browser_binding.get("query", ""),
@@ -444,6 +446,7 @@ def _execute_legacy(home, state, harness, job, timeout, *, lock_fd, config, prom
             allowed = state.reserve_attempt(task_id, load_policy(current))
         if not allowed:
             return False
+        service_state.update_progress(state.db, task_id, "执行中 · 已开始模型调用")
         if restricted:
             result = harness.run(prompt, home / "workspaces", timeout,
                                  lock_fd=lock_fd, home=home, browser_task=task_binding)

@@ -72,6 +72,7 @@ class SlackBrowserTests(unittest.TestCase):
         self.bridge = slack.Bridge(self.home, self.load_slack(), "B1")
         self.socket = Mock()
         self.web = Mock()
+        self.web.chat_postMessage.return_value = {"ok": True, "ts": "200.000001", "channel": "D1"}
 
     def load_slack(self):
         return slack.load_slack_config(tomllib.loads(self.path.read_text()))
@@ -351,6 +352,7 @@ pathlib.Path(args[args.index("--output-last-message") + 1]).write_text(reply)
         self.assertEqual(self.state.db.execute(
             "SELECT failure_count FROM policy_state").fetchone()[0], 1)
         self.bridge.deliver_one(self.state, self.web)
+        self.bridge.deliver_one(self.state, self.web)
         self.assertEqual(self.web.chat_postMessage.call_args.kwargs["text"], "Task #1 · failed")
 
     def test_r07_timeout_reaps_inflight_mcp_before_slot_reuse(self):
@@ -539,7 +541,8 @@ pathlib.Path(args[args.index("--output-last-message") + 1]).write_text(reply)
     def test_restricted_task_reads_once_and_returns_provenance(self):
         self.send("浏览 https://example.com/ 告诉我核验码和剩余座位")
         self.bridge.deliver_one(self.state, self.web)
-        self.assertEqual(self.web.chat_postMessage.call_args.kwargs["text"], "Task #1 · queued")
+        self.assertEqual(self.web.chat_postMessage.call_args.kwargs["text"],
+                         "Task #1 · 已入队（queued）\n已入队，等待执行。")
         self.tick(VARDNOX_SLACK_BOT_TOKEN="xoxb-secret", VARDNOX_TEST_KEY="sk-secret")
         row = self.state.status(1)
         self.assertEqual(row["status"], "succeeded")
@@ -589,6 +592,7 @@ pathlib.Path(args[args.index("--output-last-message") + 1]).write_text(reply)
             "SELECT browser_outcome FROM browser_tasks WHERE task_id=1").fetchone()[0], None)
         self.assertEqual(self.state.db.execute("SELECT used FROM policy_days").fetchone()[0], 1)
         self.bridge.deliver_one(self.state, self.web)
+        self.bridge.deliver_one(self.state, self.web)
         self.assertEqual(self.web.chat_postMessage.call_args.kwargs["text"], "Task #1 · failed")
 
     def test_oversized_reply_keeps_trusted_provenance_first(self):
@@ -603,6 +607,7 @@ pathlib.Path(args[args.index("--output-last-message") + 1]).write_text(reply)
         self.send("浏览 https://example.com/")
         self.tick()
         self.assertEqual(self.task(1)["status"], "succeeded")
+        self.bridge.deliver_one(self.state, self.web)
         self.bridge.deliver_one(self.state, self.web)
         kwargs = self.web.chat_postMessage.call_args.kwargs
         body = kwargs["text"]
@@ -628,6 +633,7 @@ pathlib.Path(args[args.index("--output-last-message") + 1]).write_text(reply)
         self.assertEqual(tuple(self.state.db.execute(
             "SELECT browser_outcome, browser_reason FROM browser_tasks WHERE task_id=1").fetchone()),
             ("unavailable", "page_unreachable"))
+        self.bridge.deliver_one(self.state, self.web)
         self.bridge.deliver_one(self.state, self.web)
         self.assertEqual(self.web.chat_postMessage.call_args.kwargs["text"],
                          "Task #1 · cancelled\n" + slack.browser_notice("page_unreachable"))

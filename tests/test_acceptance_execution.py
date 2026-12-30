@@ -46,6 +46,8 @@ class Gates(unittest.TestCase):
         f.send("undelivered")
         f.tick()
         f.state.db.execute("UPDATE slack_messages SET delivery='unconfirmed' WHERE task_id=2")
+        f.bridge._ensure_terminal(f.state, f.clock.return_value)
+        f.state.db.execute("UPDATE deliveries SET state='unconfirmed' WHERE task_id=2")
         f.send("queued")
         db = f.state.db
         db.executescript("""
@@ -74,13 +76,13 @@ class Gates(unittest.TestCase):
         self.assertEqual(f.rows("SELECT * FROM call_attempts ORDER BY task_id"), old)
         for _ in range(2):
             f.restart()
-            self.assertEqual(f.rows("PRAGMA user_version"), [(3,)])
+            self.assertEqual(f.rows("PRAGMA user_version"), [(6,)])
             self.assertEqual(f.rows("PRAGMA integrity_check"), [("ok",)])
             self.assertEqual(snapshot(), before)
             self.assertEqual(f.rows("SELECT task_id,day,charged_at,outcome FROM call_attempts ORDER BY id"),
                              [(*r, "legacy") for r in old])
         f.tick()
-        f.deliver(3)
+        f.deliver(6)
         self.assertEqual((len(f.final(2)), len(f.final(3)), f.used), (0, 1, 3))
 
     def test_g_03_read_only_and_concurrent_initialization(self):
@@ -104,7 +106,7 @@ class Gates(unittest.TestCase):
                             db.db.close()
                     with ThreadPoolExecutor(2) as pool:
                         self.assertEqual(list(pool.map(open_db, [True, False])), ["OK", "OK"])
-                    self.assertEqual(f.rows("PRAGMA user_version"), [(3,)])
+                    self.assertEqual(f.rows("PRAGMA user_version"), [(6,)])
                     self.assertEqual(f.rows("PRAGMA integrity_check"), [("ok",)])
                     self.assertEqual(f.used, 1)
                 else:
@@ -239,7 +241,7 @@ class CandidateTests(unittest.TestCase):
                     f.send("first")
                     f.tick(limited())
                     f.deliver()
-                    f.send("允许 #1", thread="200.000001")
+                    f.send("允许 #1", thread="200.000002")
                     f.tick(limited())
                     if f.state.status(1)["status"] == "awaiting_approval":
                         f.state.cancel(1)

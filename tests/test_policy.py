@@ -266,7 +266,7 @@ class PolicyTests(unittest.TestCase):
         self.task()
         rule = self.rule()
         loader = Mock(side_effect=AssertionError('must not load harness'))
-        before = self.state.db.total_changes
+        tasks_before = self.state.db.execute('SELECT count(*) FROM tasks').fetchone()[0]
         events = self.state.policy.events()
         with redirect_stdout(io.StringIO()) as out, patch("vardnox.core.scheduler.time.sleep", side_effect=[None, None, KeyboardInterrupt]):
             with self.assertRaises(KeyboardInterrupt):
@@ -274,7 +274,9 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('Blocked, not executed', out.getvalue())
         loader.assert_not_called()
         self.assertEqual(self.state.policy.events(), events)
-        self.assertEqual(self.state.db.total_changes, before)
+        # Worker presence heartbeats are the only writes allowed while blocked.
+        self.assertEqual(self.state.db.execute('SELECT count(*) FROM tasks').fetchone()[0],
+                         tasks_before)
         self.assertEqual(self.state.materialize(NOW), [])
         self.assertEqual(self.state.db.execute('SELECT count(*) FROM tasks WHERE schedule_id=?', (rule,)).fetchone()[0], 0)
 
@@ -440,7 +442,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(state.policy.snapshot(NOW)['failure_count'], 0)
             self.assertEqual(state.list_schedules()[0]['failure_count'], 0)
             self.assertEqual(state.db.execute('SELECT count(*) FROM call_attempts').fetchone()[0], 0)
-            self.assertEqual(state.db.execute('PRAGMA user_version').fetchone()[0], 3)
+            self.assertEqual(state.db.execute('PRAGMA user_version').fetchone()[0], 6)
         finally:
             state.db.close()
 
