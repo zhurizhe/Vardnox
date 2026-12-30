@@ -81,7 +81,7 @@ class SlackTests(unittest.TestCase):
                 slack.load_slack_config({"slack": bad})
         with self.assertRaisesRegex(ValueError, "VARDNOX_SLACK_APP_TOKEN"):
             slack.run(self.home, "check", "", "")
-        with patch.dict(sys.modules, {"slack_sdk.socket_mode": None}), self.assertRaisesRegex(RuntimeError, "extra"):
+        with patch.dict(sys.modules, {"slack_sdk.socket_mode.websocket_client": None}), self.assertRaisesRegex(RuntimeError, "extra"):
             slack.run(self.home, "serve", "xapp-test", "xoxb-test")
 
     def test_ignores_and_acknowledges_untrusted_or_non_text_events(self):
@@ -332,9 +332,9 @@ daily_call_limit = 1
         self.assertEqual(self.delivery(), "unconfirmed")
         self.web.chat_postMessage.assert_called_once()
 
-    @unittest.skipUnless(importlib.util.find_spec("slack_sdk"), "optional Slack SDK not installed")
+    @unittest.skipUnless(importlib.util.find_spec("slack_sdk") and importlib.util.find_spec("websocket"), "optional Slack extra not installed")
     def test_real_sdk_offline_event_ack_and_web_request(self):
-        from slack_sdk.socket_mode import SocketModeClient
+        from slack_sdk.socket_mode.websocket_client import SocketModeClient
         from slack_sdk.web import WebClient
 
         posts = []
@@ -356,12 +356,15 @@ daily_call_limit = 1
 
         def connect(client):
             self.assertEqual(client.issue_new_wss_url(), "wss://example.invalid/secret")
+            client.current_session = Mock(sock=SimpleNamespace(connected=True))
+            for listener in client.on_open_listeners:
+                listener(client.current_session)
             msg = vars(request())
             client.message_workers.submit(client.run_message_listeners, msg, json.dumps(msg)).result(3)
 
         self.enterContext(patch.object(WebClient, "_perform_urllib_http_request", side_effect=transport))
         self.enterContext(patch.object(SocketModeClient, "connect", connect))
-        self.enterContext(patch.object(SocketModeClient, "is_connected", return_value=True))
+        self.enterContext(patch.object(SocketModeClient, "_run_current_session"))
         send = self.enterContext(patch.object(SocketModeClient, "send_message"))
         self.enterContext(patch.object(slack, "time", SimpleNamespace(
             time=time.time, sleep=Mock(side_effect=KeyboardInterrupt))))
@@ -381,9 +384,9 @@ daily_call_limit = 1
         self.assertFalse(posts[0]["mrkdwn"])
         self.assertEqual(self.delivery(), "waiting")
 
-    @unittest.skipUnless(importlib.util.find_spec("slack_sdk"), "optional Slack SDK not installed")
+    @unittest.skipUnless(importlib.util.find_spec("slack_sdk") and importlib.util.find_spec("websocket"), "optional Slack extra not installed")
     def test_real_sdk_rejects_bad_auth_wrong_workspace_and_inactive_socket(self):
-        from slack_sdk.socket_mode import SocketModeClient
+        from slack_sdk.socket_mode.websocket_client import SocketModeClient
         from slack_sdk.web import WebClient
 
         def serve():
@@ -397,7 +400,70 @@ daily_call_limit = 1
             with self.assertRaisesRegex(ValueError, "workspace"):
                 serve()
         identity = {"team_id": "T1", "user_id": "U2", "bot_id": "B1"}
-        with patch.object(WebClient, "auth_test", return_value=identity), patch.object(SocketModeClient, "connect"):
+        # A return from connect() alone does not imply the asynchronous handshake opened.
+        wait = Mock(return_value=False)
+        with (patch.object(WebClient, "auth_test", return_value=identity),
+              patch.object(SocketModeClient, "connect"),
+              patch.object(slack, "Event", return_value=SimpleNamespace(wait=wait))):
+            with self.assertRaisesRegex(RuntimeError, "connection failed"):
+                serve()
+        wait.assert_called_once_with(15)
+
+        # The SDK may have a socket object before/after a valid connection;
+        # an open callback does not override the actual disconnected state.
+        def disconnected(client):
+            client.current_session = Mock(sock=SimpleNamespace(connected=False))
+            for listener in client.on_open_listeners:
+                listener(client.current_session)
+
+        with (patch.object(WebClient, "auth_test", return_value=identity),
+              patch.object(SocketModeClient, "_run_current_session"),
+              patch.object(SocketModeClient, "connect", disconnected)):
             with self.assertRaisesRegex(RuntimeError, "connection failed"):
                 serve()
         self.assertEqual(self.state.status(None), [])
+
+    @unittest.skipUnless(importlib.util.find_spec("slack_sdk") and importlib.util.find_spec("websocket"), "optional Slack extra not installed")
+    def test_real_sdk_disconnection_reconnect_and_sanitized_error(self):
+        from slack_sdk.socket_mode.websocket_client import SocketModeClient
+        from slack_sdk.web import WebClient
+
+        identity = {"team_id": "T1", "user_id": "U2", "bot_id": "B1"}
+        sock = SimpleNamespace(connected=True)
+        events = []
+
+        def connect(client):
+            self.assertEqual(client.ping_interval, 5)
+            client.current_session = Mock(sock=sock)
+            for listener in client.on_open_listeners:
+                listener(client.current_session)
+            for listener in client.on_error_listeners:
+                listener(client.current_session, OSError("sensitive socket URL"))
+
+        def deliver(*args):
+            events.append("deliver")
+            if events.count("deliver") == 1:
+                sock.connected = False
+                return 0
+            raise KeyboardInterrupt
+
+        def sleep(seconds):
+            if seconds == 1:
+                events.append("wait")
+                sock.connected = True
+
+        with (patch.object(WebClient, "auth_test", return_value=identity),
+              patch.object(SocketModeClient, "_run_current_session"),
+              patch.object(SocketModeClient, "connect", connect),
+              patch.object(slack.Bridge, "deliver_one", side_effect=deliver),
+              patch.object(slack.Bridge, "check_binding", side_effect=lambda: events.append("binding")),
+              patch.object(slack, "time", SimpleNamespace(time=time.time, sleep=sleep)),
+              redirect_stdout(io.StringIO()),
+              redirect_stderr(io.StringIO()) as err,
+              self.assertRaises(KeyboardInterrupt)):
+            slack.run(self.home, "serve", "xapp-test", "xoxb-test")
+        self.assertEqual(events, ["deliver", "binding", "wait", "deliver"])
+        self.assertIn("Slack disconnected.", err.getvalue())
+        self.assertIn("Slack reconnected.", err.getvalue())
+        self.assertIn("OSError", err.getvalue())
+        self.assertNotIn("sensitive socket URL", err.getvalue())

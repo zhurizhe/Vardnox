@@ -9,6 +9,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 
 from .core.browser import PageUrlError, normalize_page_url
 from .core.governance import read_config
@@ -799,7 +800,7 @@ def run(home: Path, action: str, app_token: str, bot_token: str) -> None:
     if not app_token.startswith("xapp-") or not bot_token.startswith("xoxb-"):
         raise ValueError("Set VARDNOX_SLACK_APP_TOKEN and VARDNOX_SLACK_BOT_TOKEN for the Slack bridge")
     try:
-        from slack_sdk.socket_mode import SocketModeClient
+        from slack_sdk.socket_mode.websocket_client import SocketModeClient
         from slack_sdk.web import WebClient
     except ImportError:
         raise RuntimeError("Install the Slack extra in this environment: pip install '.[slack]'") from None
@@ -807,6 +808,7 @@ def run(home: Path, action: str, app_token: str, bot_token: str) -> None:
     # SDK exceptions and logs may include response bodies or temporary WebSocket URLs.
     logger = logging.Logger("vardnox.slack")
     logger.disabled = True
+    logging.getLogger("websocket").disabled = True
     web = WebClient(token=bot_token, timeout=10, retry_handlers=[], logger=logger)
     try:
         identity = web.auth_test()
@@ -836,19 +838,31 @@ def run(home: Path, action: str, app_token: str, bot_token: str) -> None:
         state = State(home)
         with closing(state.db):
             _prepare(state)
-            client = SocketModeClient(app_token=app_token, web_client=web, logger=logger, concurrency=1)
+            opened = Event()
+            client = SocketModeClient(
+                app_token=app_token, web_client=web, logger=logger,
+                concurrency=1, ping_interval=5, trace_enabled=False,
+                on_open_listeners=[lambda ws: opened.set()],
+                on_error_listeners=[lambda ws, error: print(
+                    "Slack socket error:", type(error).__name__, file=sys.stderr, flush=True)],
+            )
+
+            def socket_ready():
+                session = client.current_session
+                sock = session.sock if session is not None else None
+                return sock is not None and bool(sock.connected)
             with closing(client):
                 client.socket_mode_request_listeners.append(bridge.receive)
                 try:
                     client.connect()
-                    if not client.is_connected():
+                    if not opened.wait(15) or not socket_ready():
                         raise RuntimeError("WebSocket handshake failed")
                 except Exception:
                     raise RuntimeError("Slack connection failed. Check Socket Mode, app token and network.") from None
                 print("Slack bridge connected. Run the worker separately to execute tasks.", flush=True)
                 connected = True
                 while True:
-                    if connected != client.is_connected():
+                    if connected != socket_ready():
                         connected = not connected
                         print("Slack reconnected." if connected else "Slack disconnected. Waiting for SDK reconnect.",
                               file=sys.stderr)

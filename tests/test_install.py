@@ -35,6 +35,7 @@ class InstallTests(unittest.TestCase):
                 metadata = wheel.read(f"{dist_info}/METADATA").decode().split("\n\n", 1)[0]
                 self.assertIn("Provides-Extra: slack", metadata)
                 self.assertIn('Requires-Dist: slack-sdk>=3.53,<4; extra == "slack"', metadata)
+                self.assertIn('Requires-Dist: websocket-client>=1.9,<2; extra == "slack"', metadata)
                 self.assertIn(f"{dist_info}/entry_points.txt", names)
                 self.assertFalse(any("__pycache__" in n or n.endswith(".pyc") for n in names))
                 record = wheel.read(f"{dist_info}/RECORD").decode("utf-8").splitlines()
