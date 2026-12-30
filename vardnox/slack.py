@@ -12,7 +12,6 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event
 
 from .core import outbox, service_state
 from .core.browser import PageUrlError, normalize_page_url
@@ -1659,13 +1658,14 @@ def run(home: Path, action: str, app_token: str, bot_token: str) -> None:
                 service_state.record(state.db, "bridge", generation, pid=os.getpid(),
                                      connection="connecting")
             try:
-                opened = Event()
+                connected_once = {"value": False}
                 client = SocketModeClient(
                     app_token=app_token, web_client=web, logger=logger,
                     concurrency=1, ping_interval=5, trace_enabled=False,
-                    on_open_listeners=[lambda ws: opened.set()],
+                    on_open_listeners=[],
                     on_error_listeners=[lambda ws, error: print(
-                        "Slack socket error:", type(error).__name__, file=sys.stderr, flush=True)],
+                        "Slack socket error:", type(error).__name__, file=sys.stderr, flush=True)
+                        if connected_once["value"] else None],
                 )
 
                 def socket_ready():
@@ -1676,10 +1676,14 @@ def run(home: Path, action: str, app_token: str, bot_token: str) -> None:
                     client.socket_mode_request_listeners.append(bridge.receive)
                     try:
                         client.connect()
-                        if not opened.wait(15) or not socket_ready():
-                            raise RuntimeError("WebSocket handshake failed")
+                        deadline = time.monotonic() + 15
+                        while not socket_ready():
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError("WebSocket handshake failed")
+                            time.sleep(0.1)
                     except Exception:
                         raise RuntimeError("Slack connection failed. Check Socket Mode, app token and network.") from None
+                    connected_once["value"] = True
                     print("Slack bridge connected. Run the worker separately to execute tasks.", flush=True)
                     connected = True
                     with state.write_transaction():
