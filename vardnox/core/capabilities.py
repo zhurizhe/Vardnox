@@ -134,6 +134,12 @@ CATALOG: dict[str, Capability] = {
         ("planned",),
         "Match planned items against read-only remote records; never writes or resends.",
     ),
+    "web.fetch@1": Capability(
+        "web.fetch@1", "network", ("personal", "public"), 20, "free", True,
+        {"url": _types(str)},
+        ("url",),
+        "Read one public HTTPS page or API (or an approved origin) with bounded size and redirects.",
+    ),
 }
 
 CAPABILITY_ID = re.compile(r"^[a-z][a-z0-9_.-]{0,40}@[1-9][0-9]*$")
@@ -201,7 +207,8 @@ class Context:
     def __init__(self, *, home: Path, run_id: int, allowed_roots: list[Path],
                  goal_inputs: dict, max_bytes: int, model_call=None, fetch=None,
                  now: float | None = None, allow_network: bool = False,
-                 publish_endpoints: tuple[str, ...] = ()):
+                 publish_endpoints: tuple[str, ...] = (),
+                 web_endpoints: tuple[str, ...] = ()):
         self.home = home
         self.run_id = run_id
         self.allowed_roots = [Path(root).resolve() for root in allowed_roots]
@@ -212,6 +219,7 @@ class Context:
         self.now = now
         self.allow_network = allow_network
         self.publish_endpoints = tuple(publish_endpoints)
+        self.web_endpoints = tuple(web_endpoints)
         self.used_bytes = 0
         self.run_dir = home / "runtime/delegation" / str(run_id)
         self.step_outputs: dict = {}
@@ -725,6 +733,12 @@ def _register_publish() -> None:
     })
 
 
+def _web_fetch(ctx: Context, args: dict) -> dict:
+    from . import web_fetch
+    return web_fetch.fetch(ctx, args)
+
+
+HANDLERS["web.fetch@1"] = _web_fetch
 _register_publish()
 
 

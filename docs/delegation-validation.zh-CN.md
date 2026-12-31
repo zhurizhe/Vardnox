@@ -2,7 +2,7 @@
 
 2026-12-30 · 基线 `8e8dbaf` + 本轮工作区改动。对应[产品需求](delegation-product.zh-CN.md)、[技术设计](delegation-design.zh-CN.md)、[开发计划](delegation-plan.zh-CN.md)、[验收用例](delegation-tests.zh-CN.md)。
 
-**结论摘要**　P0–P3 的离线实现与自动化验收已完成；2026-12-31 在 `vardnox-test` 隔离实例补做真实环境验收：真实 Slack 收件、回执、进展、终态、只读 `状态` 查询与真实 Kado 模型成功路径（I15 实联）通过，详见“真实环境验收”；主机资源限额（X05 部分）与按角色身份隔离（X04，受控替身）已实现并实测，详见相应小节。真实免费模型切换、真实平台只读连接与 X06 全链路仍未验证。未切换生产调度、未进行真实收费或发布。
+**结论摘要**　P0–P3 的离线实现与自动化验收已完成；2026-12-31 在 `vardnox-test` 隔离实例补做真实环境验收：真实 Slack 收件、回执、进展、终态、只读 `状态` 查询与真实 Kado 模型成功路径（I15 实联）通过，详见“真实环境验收”；主机资源限额（X05 部分）与按角色身份隔离（X04，受控替身）已实现并实测；新增委派只读网页采集能力 `web.fetch@1`，完成隔离步骤与真实公网验证。真实免费模型切换、真实平台只读连接与 X06 全链路仍未验证。未切换生产调度、未进行真实收费或发布。
 
 ## 环境与命令
 
@@ -79,9 +79,16 @@
   - 收尾：删除 nft 表、停止接收器，无残留进程；其他验收服务未受影响。
 - **边界**：模型角色使用受控 harness 替身，未消耗真实模型；委派的 `model.analyze@1` 与 HTTP 模型传输仍在可信 worker 进程内执行（未拆为独立传输子进程）；受限浏览器模式沿用既有 `[browser] command`（vnxweb）启动器；步骤输出目录归步骤身份私有（`report.md` 在 `step_home` 下 0700 目录，正文随运行结果返回）；worker 崩溃时 `model_scratch` 临时目录未做自动回收；X06、F01–F11、P07 真实平台与 D14 仍未执行。
 
+## 网页采集能力（web.fetch@1，2026-12-31）
+
+- **实现**：能力目录新增 `web.fetch@1`（`vardnox/core/web_fetch.py`），供委派步骤做受控只读 HTTP(S) GET。需 `[delegation] allow_network = true`；未列入 `[delegation] web_endpoints` 的目标仅允许公网 HTTPS 443（拒绝 IP 字面量、凭据、私网/环回/链路本地/元数据主机与私有后缀，DNS 解析须全部为公网单播）；`web_endpoints` 中显式批准的来源（如本机受控接收器）可用 HTTP 或私有地址。重定向最多 3 跳且逐跳按同一规则校验，越权即 `redirect_blocked`；不发送凭据、Cookie 或请求体。返回 `status`、`url`/`source_ref`、`title`、去标签纯文本 `text`（JSON/纯文本原样保留）、`sha256`、`fetched_at`/`observed_at`、`truncated`、`bytes`、`redirects`；原始响应上限 512 KB、文本上限 100,000 字符，字节计入运行预算；二进制内容 `unsupported_content`，非 2xx 状态作为数据返回（便于可用性类任务）。`[isolation]` 步骤子进程协议同步传递 `web_endpoints`。新增 `tests/test_web_fetch.py` 10 项（HTML 标题/正文提取、与 `json.parse@1` 组合、开关关闭拒绝、未批准目标各类拒绝、重定向放行与拦截、二进制与体积/预算上限、404 作为数据、配置校验、隔离步骤传递 `web_endpoints`）。
+- **主机验证（隔离步骤 + nft 出口）**：`vardnox-test` X04 实例配置 `web_endpoints = ["http://127.0.0.1:18080"]` 并重跑 `x04_setup.sh`。经 `vnxstep` 隔离步骤执行 `web.fetch@1` 抓取允许接收器 `/page.html`：任务与步骤 `succeeded`，返回标题「X04 页面」、正文含 `X04WEB`、`source_ref=http://127.0.0.1:18080/page.html`、`status=200`、`bytes=96`。重定向到禁止目标 → `failed`/`redirect_blocked`；未批准的本机 HTTP 目标 → `failed`/`https_required`；IP 字面量 HTTPS 目标 → `failed`/`invalid_url`；禁止监听收到 0 次连接。
+- **真实公网验证**：测试机临时实例（非隔离、`allow_network = true`、无 `web_endpoints`）经委派步骤抓取 `https://example.com/`：`succeeded`，标题 `Example Domain`，状态 200，`source_ref=https://example.com/`，正文 577 字节。
+- **边界**：仅做静态 HTTP GET（不执行 JavaScript）；动态渲染页面仍需既有 Slack 聊天路径的受控浏览器；DNS 校验后按主机名连接（与既有公开网页模式一致，未做连接级 IP 固定）；F01–F11 业务样本本身尚未逐项执行（能力已具备，真实数据源与样本待定）。
+
 ## 已知限制与后续
 
 - 发布辅助核验/观察账本保存在 `home/runtime/publish/ledger.json`（单 worker 串行写入），未新增 SQLite 表；如后续需要多进程或审计查询可迁移入结构版本 7。
 - `publish.reconcile@1` 的网络只读查询需显式配置 `[delegation] allow_network = true` 与 `publish_endpoints` 来源白名单；仅 GET、不跟随重定向、不带凭据。
-- 真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、X06 完整串联、F01–F11 业务样本与 D14 实际移交仍为未验证项；X04/X05 为受控替身主机验证，模型传输仍在 worker 进程内；不因离线通过或部分主机验证而宣称已验收。
+- 真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、X06 完整串联、F01–F11 业务样本与 D14 实际移交仍为未验证项；X04/X05 为受控替身主机验证，模型传输仍在 worker 进程内；`web.fetch@1` 仅支持静态 HTTP GET（动态页面仍走 Slack 聊天路径的受控浏览器）；不因离线通过或部分主机验证而宣称已验收。
 - 原计划 11 个业务样本（F01–F11）与实际移交 D14 未在本轮执行。

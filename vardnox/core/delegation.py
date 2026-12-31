@@ -51,6 +51,7 @@ class DelegationConfig:
     retry_delays: tuple[int, ...] = DEFAULT_RETRY_DELAYS
     allow_network: bool = False
     publish_endpoints: tuple[str, ...] = ()
+    web_endpoints: tuple[str, ...] = ()
 
 
 def load_delegation_config(config: dict, home: Path) -> DelegationConfig:
@@ -58,7 +59,7 @@ def load_delegation_config(config: dict, home: Path) -> DelegationConfig:
     allowed_keys = {
         "enabled", "allowed_roots", "max_steps", "max_revisions", "max_model_calls",
         "max_requests", "max_bytes", "max_items", "max_amount", "total_timeout_seconds",
-        "retry_delays", "allow_network", "publish_endpoints",
+        "retry_delays", "allow_network", "publish_endpoints", "web_endpoints",
     }
     if not isinstance(spec, dict) or spec.keys() - allowed_keys:
         raise ValueError("Unexpected [delegation] configuration key")
@@ -100,6 +101,17 @@ def load_delegation_config(config: dict, home: Path) -> DelegationConfig:
         if parts.scheme not in ("http", "https") or not parts.netloc or parts.path not in ("", "/"):
             raise ValueError("delegation.publish_endpoints entries must be http(s) origins")
         resolved_endpoints.append(f"{parts.scheme}://{parts.netloc}".lower())
+    web = spec.get("web_endpoints", [])
+    if not isinstance(web, list) or any(
+            not isinstance(item, str) or not item.strip() for item in web):
+        raise ValueError("delegation.web_endpoints must be a list of origins")
+    resolved_web = []
+    for item in web:
+        from urllib.parse import urlsplit
+        parts = urlsplit(item.strip())
+        if parts.scheme not in ("http", "https") or not parts.netloc or parts.path not in ("", "/"):
+            raise ValueError("delegation.web_endpoints entries must be http(s) origins")
+        resolved_web.append(f"{parts.scheme}://{parts.netloc}".lower())
     return DelegationConfig(
         enabled=enabled, allowed_roots=tuple(resolved_roots),
         max_steps=positive("max_steps", 8), max_revisions=positive("max_revisions", 3, 0),
@@ -108,7 +120,7 @@ def load_delegation_config(config: dict, home: Path) -> DelegationConfig:
         max_items=positive("max_items", 200), max_amount=positive("max_amount", 0, 0),
         total_timeout_seconds=positive("total_timeout_seconds", 300),
         retry_delays=tuple(delays), allow_network=allow_network,
-        publish_endpoints=tuple(resolved_endpoints))
+        publish_endpoints=tuple(resolved_endpoints), web_endpoints=tuple(resolved_web))
 
 
 # ---------------------------------------------------------------------------
@@ -1494,7 +1506,8 @@ def execute_run(home: Path, state, job, timeout: int, *, config: dict,
             model_call=_make_model_call(state, config, home, run, step_id, dcfg, data_class,
                                         remaining_time, model_hook=model_hook, now=now),
             now=time.time(), allow_network=dcfg.allow_network,
-            publish_endpoints=dcfg.publish_endpoints)
+            publish_endpoints=dcfg.publish_endpoints,
+            web_endpoints=dcfg.web_endpoints)
         for sid, previous_row in steps.items():
             if previous_row["status"] == "succeeded" and previous_row["result"]:
                 try:
@@ -1510,7 +1523,8 @@ def execute_run(home: Path, state, job, timeout: int, *, config: dict,
                     step_outputs=ctx.step_outputs,
                     allowed_roots=[Path(p) for p in dcfg.allowed_roots],
                     max_bytes=remaining_bytes, allow_network=dcfg.allow_network,
-                    publish_endpoints=dcfg.publish_endpoints, timeout=remaining_time)
+                    publish_endpoints=dcfg.publish_endpoints,
+                    web_endpoints=dcfg.web_endpoints, timeout=remaining_time)
                 ctx.used_bytes = used_bytes
             else:
                 output = capabilities.execute_step(ctx, step_def)

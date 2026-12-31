@@ -157,7 +157,7 @@ def _parse_step_response(raw: bytes, max_bytes: int) -> tuple[dict, int]:
 
 def run_step(iso: IsolationConfig, *, run_id: int, step: dict, goal_inputs: dict,
              step_outputs: dict, allowed_roots, max_bytes: int, allow_network: bool,
-             publish_endpoints, timeout: float) -> tuple[dict, int]:
+             publish_endpoints, timeout: float, web_endpoints=()) -> tuple[dict, int]:
     """Execute one capability step in the isolated step role and validate its result."""
     from .capabilities import CapabilityError
     if not iso.enabled:
@@ -171,6 +171,7 @@ def run_step(iso: IsolationConfig, *, run_id: int, step: dict, goal_inputs: dict
         "goal_inputs": goal_inputs, "step_outputs": step_outputs,
         "max_bytes": int(max_bytes), "allow_network": bool(allow_network),
         "publish_endpoints": list(publish_endpoints),
+        "web_endpoints": list(web_endpoints),
     }
     try:
         data = json.dumps(request, ensure_ascii=False).encode("utf-8")
@@ -235,7 +236,8 @@ def cli_step_run() -> int:
             allowed_roots=[Path(item) for item in request["allowed_roots"]],
             goal_inputs=request.get("goal_inputs") or {}, max_bytes=int(request["max_bytes"]),
             model_call=None, allow_network=bool(request.get("allow_network")),
-            publish_endpoints=tuple(request.get("publish_endpoints") or ()))
+            publish_endpoints=tuple(request.get("publish_endpoints") or ()),
+            web_endpoints=tuple(request.get("web_endpoints") or ()))
         ctx.step_outputs = request.get("step_outputs") or {}
     except (KeyError, TypeError, ValueError):
         _emit({"ok": False, "code": "invalid_request", "message": "Request is invalid"})

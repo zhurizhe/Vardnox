@@ -401,6 +401,18 @@ real-provider acceptance passed in the isolated Linux acceptance instance on
   off unless `[delegation] allow_network = true` and `publish_endpoints` lists
   the allowed origins; requests are GET-only, follow no redirects and carry no
   credentials.
+- **Read-only web collection**: `web.fetch@1` performs one bounded HTTP(S) GET
+  for a delegation step. It requires `[delegation] allow_network = true`;
+  targets must be public HTTPS on port 443 with no IP literal, credentials or
+  private/metadata host, unless the origin is explicitly listed in
+  `[delegation] web_endpoints` (which may use HTTP or private addresses for
+  controlled endpoints). Redirects are followed up to 3 hops with the same
+  validation per hop. The result carries `status`, `url`/`source_ref`, `title`,
+  plain `text` (HTML tags and scripts stripped; JSON/text kept), `sha256`,
+  `fetched_at`, `truncated`, `bytes` and `redirects`; raw size is capped at
+  512 KB, text at 100,000 characters, and bytes count against the run budget.
+  No credentials, cookies or request bodies are sent. It works inside the
+  optional `[isolation]` step launcher.
 
 ## Failure gates and daily call limits
 
