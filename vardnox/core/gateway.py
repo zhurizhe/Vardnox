@@ -244,7 +244,7 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
             except Exception:
                 unconfirmed = None
             print(json.dumps({
-                "worker": service_state.worker_snapshot(state.db, now),
+                "worker": service_state.worker_snapshot(state.db, now, role=state.role),
                 "bridge": service_state.bridge_snapshot(state.db, now),
                 "execution_enabled": config.get("execution_enabled") is True,
                 "tasks": counts, "policy": policy, "unconfirmed_deliveries": unconfirmed,
@@ -258,7 +258,7 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
             elif args.policy_command == "status":
                 print(json.dumps(state.policy.snapshot(time.time()), indent=2))
             else:
-                cursor = state.db.execute("SELECT coalesce(max(id),0) FROM policy_events").fetchone()[0]
+                cursor = state.policy.cursor()
                 with state.write_transaction():
                     state.policy.resume(time.time())
                 report_events(state, cursor)
@@ -284,7 +284,7 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
             elif args.schedule_command == "pause":
                 state.pause_schedule(args.id)
             elif args.schedule_command == "resume":
-                cursor = state.db.execute("SELECT coalesce(max(id),0) FROM policy_events").fetchone()[0]
+                cursor = state.policy.cursor()
                 state.resume_schedule(args.id, time.time())
                 report_events(state, cursor)
             elif args.schedule_command == "remove":

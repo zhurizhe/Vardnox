@@ -23,8 +23,9 @@ from .supervisor import HarnessLoader, execute
 class _Heartbeat:
     """Independent heartbeat so a long model call does not look stale."""
 
-    def __init__(self, home: Path, generation: str, interval: float = 5.0):
-        self.path = home / "tasks/state.sqlite3"
+    def __init__(self, home: Path, generation: str, interval: float = 5.0, *, database=None, role="worker"):
+        self.path = database or home / "tasks/state.sqlite3"
+        self.role = role
         self.generation = generation
         self.interval = interval
         self.stop = threading.Event()
@@ -41,8 +42,8 @@ class _Heartbeat:
                 try:
                     now = time.time()
                     db.execute("""UPDATE service_status SET heartbeat=?,updated=?
-                        WHERE role='worker' AND generation=? AND state='running'""",
-                               (now, now, self.generation))
+                        WHERE role=? AND generation=? AND state='running'""",
+                               (now, now, self.role, self.generation))
                 finally:
                     db.close()
             except sqlite3.Error:
@@ -63,15 +64,15 @@ def report_events(state, after):
 
 
 def work(home: Path, state: State, load_harness: HarnessLoader, *, once: bool) -> None:
-    with (home / "runtime/worker.lock").open("a") as lock:
+    with (state.worker_lock or home / "runtime/worker.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("A worker already owns this home") from None
         generation = service_state.new_generation()
         with state.write_transaction():
-            service_state.record(state.db, "worker", generation, pid=os.getpid())
-        pulse = _Heartbeat(home, generation)
+            service_state.record(state.db, state.worker_role, generation, pid=os.getpid())
+        pulse = _Heartbeat(home, generation, database=state.database, role=state.worker_role)
         pulse.start()
         try:
             _work_loop(home, state, load_harness, once=once, generation=generation,
@@ -79,7 +80,7 @@ def work(home: Path, state: State, load_harness: HarnessLoader, *, once: bool) -
         finally:
             pulse.close()
             with state.write_transaction():
-                service_state.mark_stopped(state.db, "worker", generation)
+                service_state.mark_stopped(state.db, state.worker_role, generation)
 
 
 def _work_loop(home: Path, state: State, load_harness: HarnessLoader, *, once: bool,
@@ -98,11 +99,14 @@ def _work_loop(home: Path, state: State, load_harness: HarnessLoader, *, once: b
     load_limits(config)
     load_isolation_config(config)
     binding, browser_binding = config.get("harness"), config.get("browser")
+    queue_binding = config.get("task_queue")
     harness = None
-    cursor = state.db.execute("SELECT coalesce(max(id),0) FROM policy_events").fetchone()[0]
+    cursor = state.policy.cursor()
     announced = None
     while True:
         current = read_config(home)
+        if current.get("task_queue") != queue_binding:
+            raise RuntimeError("Task queue configuration changed. Restart the worker.")
         execution_timeout(current)
         settings = load_policy(current)
         load_limits(current)
@@ -111,7 +115,7 @@ def _work_loop(home: Path, state: State, load_harness: HarnessLoader, *, once: b
             now = time.time()
             state.policy.configure(settings, now)
             reasons = state.policy.reasons(now)
-            service_state.heartbeat(state.db, "worker", generation, now=now)
+            service_state.heartbeat(state.db, state.worker_role, generation, now=now)
         cursor = report_events(state, cursor)
         if reasons:
             message = "Blocked, not executed: " + ", ".join(reasons)
@@ -125,10 +129,11 @@ def _work_loop(home: Path, state: State, load_harness: HarnessLoader, *, once: b
             continue
         announced = None
         # A pure delegation run does not need the native Harness preflight.
+        role_clause, role_args = state.role_clause("t.")
         next_row = state.db.execute("""SELECT t.id,t.run_id FROM tasks t
             LEFT JOIN schedules s ON t.schedule_id=s.id
             WHERE t.status='queued' AND t.due<=? AND s.auto_pause_reason IS NULL
-            ORDER BY t.due,t.id LIMIT 1""", (time.time(),)).fetchone()
+            """ + role_clause + " ORDER BY t.due,t.id LIMIT 1", (time.time(), *role_args)).fetchone()
         needs_harness = next_row is None or next_row["run_id"] is None
         if needs_harness:
             if harness is None:
@@ -138,6 +143,8 @@ def _work_loop(home: Path, state: State, load_harness: HarnessLoader, *, once: b
             now = time.time()
             # Recheck after preflight and a possible writer-lock wait.
             latest = read_config(home)
+            if latest.get("task_queue") != queue_binding:
+                raise RuntimeError("Task queue configuration changed. Restart the worker.")
             timeout = bound_timeout(latest, binding, browser_binding)
             load_limits(latest)
             load_isolation_config(latest)
@@ -156,6 +163,8 @@ def _work_loop(home: Path, state: State, load_harness: HarnessLoader, *, once: b
                 # Preserve the existing rollback boundary for policy/config
                 # changes made during cron calculation/materialization.
                 latest = read_config(home)
+                if latest.get("task_queue") != queue_binding:
+                    raise RuntimeError("Task queue configuration changed. Restart the worker.")
                 timeout = bound_timeout(latest, binding, browser_binding)
                 state.policy.configure(load_policy(latest), now)
                 job = state.claim(now)

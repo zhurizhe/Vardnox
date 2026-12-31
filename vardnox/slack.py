@@ -470,7 +470,7 @@ def _status_reply(state: State, config: dict, binding, now: float) -> str:
         lines.append("入口：Slack 桥接已停止")
     else:
         lines.append("入口：在线（本次查询由入口处理，未记录心跳）")
-    worker = service_state.worker_snapshot(state.db, now)
+    worker = service_state.worker_snapshot(state.db, now, role=state.role)
     if worker["status"] == "running":
         line = f"执行器：运行中（心跳 {_age_text(worker['heartbeat_age'])}）"
         if worker["current_task"] is not None:
@@ -495,9 +495,29 @@ def _status_reply(state: State, config: dict, binding, now: float) -> str:
     reasons = state.policy.reasons(now)
     lines.append("暂停原因：" + ("、".join(_STATUS_REASONS.get(r, r) for r in reasons) if reasons else "无"))
     row = state.policy.row()
-    used = state.db.execute("SELECT used FROM policy_days WHERE day=?", (utc_day(now),)).fetchone()
-    remaining = max(0, row["daily_call_limit"] - (used[0] if used else 0))
+    used = state.policy.used(utc_day(now))
+    remaining = max(0, row["daily_call_limit"] - used)
     lines.append(f"今日剩余尝试：{remaining} 次（UTC 日）")
+    if state.role is not None:
+        from .core.policy import Policy
+        for role in ("chat", "research"):
+            counts_by_role = {r["status"]: r["count"] for r in state.db.execute(
+                "SELECT status,count(*) count FROM tasks WHERE queue_role=? GROUP BY status", (role,))}
+            presence = service_state.worker_snapshot(state.db, now, role=role)
+            label = "聊天" if role == "chat" else "研究"
+            p = Policy(state.db, role)
+            available = max(0, p.row()["daily_call_limit"] - p.used(utc_day(now)))
+            active = presence["current_task"]
+            active_text = f"，当前 #{active}" if active is not None else ""
+            latest = state.db.execute("SELECT id,status,error_code FROM tasks WHERE queue_role=? ORDER BY id DESC LIMIT 1", (role,)).fetchone()
+            latest_text = f"，最近 #{latest['id']} {latest['status']}" if latest else ""
+            if latest and latest["error_code"]:
+                latest_text += "（" + _ERROR_TEXT.get(latest["error_code"], "执行未完成") + "）"
+            next_due = state.db.execute("SELECT min(next_due) FROM schedules WHERE queue_role=? AND enabled=1 AND auto_pause_reason IS NULL", (role,)).fetchone()[0]
+            next_text = f"，下次 {_utc_text(next_due)}" if next_due else ""
+            reasons = p.reasons(now)
+            paused = "，暂停：" + "、".join(_STATUS_REASONS.get(r,r) for r in reasons) if reasons else ""
+            lines.append(f"{label}：{presence['status']}{active_text}，等待 {counts_by_role.get('queued',0)}，执行中 {counts_by_role.get('running',0)}，今日剩余 {available}{latest_text}{next_text}{paused}")
     lines.append("模型候选：" + _candidate_summary(state, config, now))
     lines.append("未确认投递：" + _unconfirmed_summary(state, binding, now))
     return "\n".join(lines)
@@ -509,6 +529,13 @@ def _task_status_reply(state: State, config: dict, binding, channel: str,
         WHERE t.id=? AND m.app_id=? AND m.team_id=? AND m.user_id=? AND m.bot_id=?
           AND m.channel=? AND substr(m.channel,1,1)='D' AND m.kind IN ('chat','browser','delegation')""",
                            (task_id, *binding, channel)).fetchone()
+    if row is None and state.role == "chat" and channel.startswith("D"):
+        # Status metadata only: never expose background prompt, result, credentials or context.
+        public = state.db.execute("SELECT id,status,error_code,due,started,finished FROM tasks WHERE id=? AND queue_role='research'", (task_id,)).fetchone()
+        if public is not None:
+            when = public["finished"] or public["started"] or public["due"]
+            reason = _ERROR_TEXT.get(public["error_code"], "执行未完成" if public["error_code"] else "无")
+            return f"研究任务 #{task_id} · {public['status']}\n最近变化：{_utc_text(when)}\n原因：{reason}"
     if row is None:
         return "该任务号不可查询。"
     status_text = {
@@ -549,7 +576,7 @@ def _task_status_reply(state: State, config: dict, binding, channel: str,
         elif config.get("execution_enabled") is not True:
             reason = "执行开关已关闭"
     lines.append("原因：" + reason)
-    worker = service_state.worker_snapshot(state.db, now)
+    worker = service_state.worker_snapshot(state.db, now, role=state.role)
     if row["status"] == "awaiting_approval":
         action = f"在原审批线程回复 允许 #{task_id} 或 拒绝 #{task_id}"
     elif row["status"] == "running":
@@ -1310,7 +1337,7 @@ class Bridge:
 
     def _detect_notices(self, state: State, now: float) -> None:
         """Queue one notice per stale worker generation / overdue task."""
-        worker = service_state.worker_snapshot(state.db, now)
+        worker = service_state.worker_snapshot(state.db, now, role=state.role)
         generation = worker.get("generation")
         if not generation:
             return

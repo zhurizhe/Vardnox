@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import time
+import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -11,24 +12,40 @@ from .errors import HINTS
 from .policy import Policy
 from .schedule import advance_due, initial_due
 
-CURRENT_SCHEMA = 6
+CURRENT_SCHEMA = 7
 
 
 class State:
     def __init__(self, home: Path, *, migrate: bool = True):
         database = home / "tasks/state.sqlite3"
+        self.role = None
+        config_path = home / "config.toml"
+        if config_path.is_file():
+            config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+            queue = config.get("task_queue")
+            if queue is not None:
+                if not isinstance(queue, dict) or set(queue) != {"role", "database"}:
+                    raise ValueError("task_queue requires role and database")
+                if queue["role"] not in ("research", "chat"):
+                    raise ValueError("Invalid task_queue role")
+                database = Path(queue["database"])
+                if not database.is_absolute() or not database.is_file():
+                    raise ValueError("task_queue.database must be an existing absolute SQLite path")
+                database = database.resolve()
+                self.role = queue["role"]
+        self.database = database
         self.db = sqlite3.connect(database, isolation_level=None)
         if migrate:
             # The database belongs to the trusted worker identity only.
             try:
-                os.chmod(home / "tasks", 0o700)
+                os.chmod(database.parent, 0o700)
                 for path in (database, Path(str(database) + "-wal"), Path(str(database) + "-shm")):
                     if path.exists():
                         os.chmod(path, 0o600)
             except OSError:
                 pass
         self.db.row_factory = sqlite3.Row
-        self.policy = Policy(self.db)
+        self.policy = Policy(self.db, self.role)
         self.approval_timeout = 600
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         if version > CURRENT_SCHEMA:
@@ -43,7 +60,7 @@ class State:
                     self._initialize_schema()
                     version = 1
                 if version == 1:
-                    self.policy.migrate()
+                    Policy(self.db).migrate()
                     version = 2
                 if version < 3:
                     self._migrate_v3()
@@ -56,6 +73,46 @@ class State:
                     version = 5
                 if version < 6:
                     self._migrate_v6()
+                    version = 6
+                if version < 7:
+                    self._migrate_v7()
+        if self.db.execute("PRAGMA user_version").fetchone()[0] >= 7:
+            if self.role is not None and migrate:
+                with self.write_transaction():
+                    self.db.execute("UPDATE queue_mode SET split=1 WHERE id=1")
+            split = self.db.execute("SELECT split FROM queue_mode WHERE id=1").fetchone()[0]
+            if split and self.role is None:
+                self.db.close()
+                raise ValueError("Shared task database requires an explicit role")
+            if self.role is not None and not split:
+                self.db.close()
+                raise ValueError("Shared task database must first be opened by a worker")
+
+    @property
+    def worker_role(self):
+        return "worker" if self.role is None else "worker-" + self.role
+
+    @property
+    def worker_lock(self):
+        return self.database.parent / ("worker-" + self.role + ".lock") if self.role else None
+
+    def role_clause(self, alias=""):
+        return (f" AND {alias}queue_role=?", (self.role,)) if self.role else ("", ())
+
+    def _migrate_v7(self):
+        for table in ("tasks", "schedules"):
+            if "queue_role" not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN queue_role TEXT NOT NULL DEFAULT 'research' CHECK(queue_role IN ('research','chat'))")
+        self.db.execute("CREATE TABLE IF NOT EXISTS queue_mode(id INTEGER PRIMARY KEY CHECK(id=1),split INTEGER NOT NULL DEFAULT 0)")
+        self.db.execute("INSERT OR IGNORE INTO queue_mode(id) VALUES(1)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS queue_role_due ON tasks(queue_role,status,due,id)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS schedule_role_due ON schedules(queue_role,enabled,next_due,id)")
+        # Research retains its historical policy and charges. Chat begins a fresh ledger.
+        for table in ("policy_state", "policy_days", "policy_events", "model_cooldowns"):
+            ddl = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()[0]
+            self.db.execute(ddl.replace("CREATE TABLE " + table, "CREATE TABLE IF NOT EXISTS chat_" + table, 1))
+        self.db.execute("INSERT OR IGNORE INTO chat_policy_state(id) VALUES(1)")
+        self.db.execute("PRAGMA user_version=7")
 
     @contextmanager
     def write_transaction(self):
@@ -313,7 +370,7 @@ class State:
     def enqueue(self, task: str, due: float) -> int:
         if not task.strip():
             raise ValueError("Empty task")
-        cur = self.db.execute("INSERT INTO tasks(task, due) VALUES (?, ?)", (task, due))
+        cur = self.db.execute("INSERT INTO tasks(task, due, queue_role) VALUES (?, ?, ?)", (task, due, self.role or "research"))
         return cur.lastrowid
 
     def cancel(self, task_id: int) -> None:
@@ -331,8 +388,8 @@ class State:
         if not task.strip():
             raise ValueError("Empty task")
         cur = self.db.execute(
-            "INSERT INTO schedules(task, kind, spec, next_due, created) VALUES (?, ?, ?, ?, ?)",
-            (task, kind, spec, next_due, time.time()),
+            "INSERT INTO schedules(task, kind, spec, next_due, created, queue_role) VALUES (?, ?, ?, ?, ?, ?)",
+            (task, kind, spec, next_due, time.time(), self.role or "research"),
         )
         return cur.lastrowid
 
@@ -374,10 +431,10 @@ class State:
         with self.write_transaction():
             if self.policy.reasons(now):
                 return []
+            role_clause, role_args = self.role_clause()
             rows = self.db.execute("""
-                SELECT id, task, kind, spec, next_due FROM schedules
-                WHERE enabled=1 AND auto_pause_reason IS NULL AND next_due<=? ORDER BY next_due, id
-            """, (now,)).fetchall()
+                SELECT id, task, kind, spec, next_due, queue_role FROM schedules
+                WHERE enabled=1 AND auto_pause_reason IS NULL AND next_due<=?""" + role_clause + " ORDER BY next_due, id", (now, *role_args)).fetchall()
             for row in rows:
                 try:
                     next_due = advance_due(row["kind"], row["spec"], row["next_due"], now)
@@ -386,10 +443,10 @@ class State:
                                     (str(exc), row["id"]))
                     continue
                 cur = self.db.execute("""
-                    INSERT INTO tasks(task, due, schedule_id) VALUES (?, ?, ?)
+                    INSERT INTO tasks(task, due, schedule_id, queue_role) VALUES (?, ?, ?, ?)
                     ON CONFLICT(schedule_id) WHERE status='queued' AND schedule_id IS NOT NULL
                     DO NOTHING
-                """, (row["task"], now, row["id"]))
+                """, (row["task"], now, row["id"], row["queue_role"]))
                 if cur.rowcount:
                     created.append(cur.lastrowid)
                 self.db.execute(
@@ -401,16 +458,17 @@ class State:
     def claim(self, now: float) -> sqlite3.Row | None:
         if self.policy.reasons(now):
             return None
+        role_clause, role_args = self.role_clause("t.")
         return self.db.execute("""
             UPDATE tasks SET status='running', started=?
             WHERE id=(SELECT t.id FROM tasks t LEFT JOIN schedules s ON t.schedule_id=s.id
-                      WHERE t.status='queued' AND t.due<=? AND s.auto_pause_reason IS NULL
+                      WHERE t.status='queued' AND t.due<=? AND s.auto_pause_reason IS NULL""" + role_clause + """
                         AND (t.conv_key IS NULL OR NOT EXISTS (
                             SELECT 1 FROM tasks p WHERE p.conv_key=t.conv_key
                               AND p.status='awaiting_approval' AND p.id<t.id))
                       ORDER BY t.due,t.id LIMIT 1)
             RETURNING id, task, conv_key, data_class, run_id
-        """, (now, now)).fetchone()
+        """, (now, now, *role_args)).fetchone()
 
     def browser_binding(self, task_id: int, config: dict):
         """Return (url, origin) only for a still-authorised Slack DM browser task.
@@ -512,9 +570,10 @@ class State:
                browser_outcome=None, browser_reason=None, browser_record=None) -> None:
         with self.write_transaction():
             now = time.time()
+            role_clause, role_args = self.role_clause()
             row = self.db.execute("""UPDATE tasks SET status=?,finished=?,result=?,error=?,error_code=?
-                WHERE id=? AND status IN ('running','awaiting_approval') RETURNING schedule_id""",
-                                  (status, now, result, error, error_code, task_id)).fetchone()
+                WHERE id=? AND status IN ('running','awaiting_approval')""" + role_clause + " RETURNING schedule_id",
+                                  (status, now, result, error, error_code, task_id, *role_args)).fetchone()
             if row is not None:
                 if browser_outcome is not None:
                     record = browser_record or {}
@@ -559,6 +618,8 @@ class State:
                            input_digest=None, amount_cap=None, currency=None) -> int:
         """Move a running task to awaiting_approval and record one pending request."""
         with self.write_transaction():
+            if self.role and self.db.execute("SELECT 1 FROM tasks WHERE id=? AND queue_role=? AND status='running'", (task_id,self.role)).fetchone() is None:
+                raise RuntimeError("Task does not belong to this running queue")
             try:
                 row = self.db.execute("""SELECT m.channel,m.thread_ts,m.user_id,m.app_id,m.team_id,m.bot_id
                     FROM slack_messages m WHERE m.task_id=?""", (task_id,)).fetchone()
@@ -613,8 +674,11 @@ class State:
         """Expire pending approvals whose window closed without any reply."""
         expired = 0
         with self.write_transaction():
-            rows = self.db.execute("""SELECT id,task_id FROM approvals
-                WHERE status='pending' AND expires_at<=?""", (now,)).fetchall()
+            if self.role is None:
+                rows = self.db.execute("SELECT id,task_id FROM approvals WHERE status='pending' AND expires_at<=?", (now,)).fetchall()
+            else:
+                rows = self.db.execute("""SELECT a.id,a.task_id FROM approvals a JOIN tasks t ON t.id=a.task_id
+                    WHERE a.status='pending' AND a.expires_at<=? AND t.queue_role=?""", (now,self.role)).fetchall()
             for row in rows:
                 cur = self.db.execute("""UPDATE approvals SET status='expired', decided_at=?
                     WHERE id=? AND status='pending'""", (now, row["id"]))
@@ -630,11 +694,12 @@ class State:
         return bool(cur.rowcount)
 
     def recover(self) -> None:
+        role_clause, role_args = self.role_clause()
         self.db.execute("""
             UPDATE tasks SET status='interrupted', finished=?, error='Worker stopped',
                              error_code='interrupted'
             WHERE status='running'
-        """, (time.time(),))
+        """ + role_clause, (time.time(), *role_args))
 
     def status(self, task_id: int | None):
         if task_id is None:

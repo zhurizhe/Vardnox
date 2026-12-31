@@ -437,7 +437,7 @@ class MultiEndpointFallbackTests(NextTestBase):
         self.addCleanup(state.db.close)
         rows = state.db.execute("SELECT task_id,day,charged_at,attempt_no,outcome FROM call_attempts").fetchall()
         self.assertEqual([tuple(r) for r in rows], [(7, "2027-01-01", 123.0, 1, "legacy")])
-        self.assertEqual(state.db.execute("PRAGMA user_version").fetchone()[0], 6)
+        self.assertEqual(state.db.execute("PRAGMA user_version").fetchone()[0], 7)
         # New attempts can be added for another task without touching the old row.
         task = state.enqueue("new", 1000.0)
         state.db.execute("UPDATE tasks SET status='running' WHERE id=?", (task,))

@@ -39,7 +39,7 @@ class SchemaMigrationTests(unittest.TestCase):
         self.assertEqual(f.rows("SELECT status FROM tasks WHERE id=1"), [("awaiting_approval",)])
         downgrade_to_v3(f)
         f.restart()
-        self.assertEqual(f.rows("PRAGMA user_version"), [(6,)])
+        self.assertEqual(f.rows("PRAGMA user_version"), [(7,)])
         for table in V4_TABLES:
             self.assertTrue(f.rows(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)))

@@ -76,7 +76,7 @@ class Gates(unittest.TestCase):
         self.assertEqual(f.rows("SELECT * FROM call_attempts ORDER BY task_id"), old)
         for _ in range(2):
             f.restart()
-            self.assertEqual(f.rows("PRAGMA user_version"), [(6,)])
+            self.assertEqual(f.rows("PRAGMA user_version"), [(7,)])
             self.assertEqual(f.rows("PRAGMA integrity_check"), [("ok",)])
             self.assertEqual(snapshot(), before)
             self.assertEqual(f.rows("SELECT task_id,day,charged_at,outcome FROM call_attempts ORDER BY id"),
@@ -106,7 +106,7 @@ class Gates(unittest.TestCase):
                             db.db.close()
                     with ThreadPoolExecutor(2) as pool:
                         self.assertEqual(list(pool.map(open_db, [True, False])), ["OK", "OK"])
-                    self.assertEqual(f.rows("PRAGMA user_version"), [(6,)])
+                    self.assertEqual(f.rows("PRAGMA user_version"), [(7,)])
                     self.assertEqual(f.rows("PRAGMA integrity_check"), [("ok",)])
                     self.assertEqual(f.used, 1)
                 else:

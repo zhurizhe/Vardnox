@@ -1765,7 +1765,7 @@ def materialize_rules(state, config: dict, home: Path, now: float) -> list[int]:
         dcfg = load_delegation_config(config, home)
     except ValueError:
         return []
-    if not dcfg.enabled:
+    if not dcfg.enabled or state.role == "research":
         return []
     created = []
     rows = state.db.execute("""SELECT * FROM delegation_rules WHERE enabled=1 AND next_due<=?
@@ -1822,8 +1822,9 @@ def recover_runs(state) -> None:
     """Resume safe delegation runs after a restart; freeze uncertain model work."""
     now = time.time()
     quota.recover_inflight(state, now)
+    role_clause, role_args = state.role_clause("t.")
     rows = state.db.execute("""SELECT t.id AS task_id,r.* FROM tasks t JOIN runs r ON r.id=t.run_id
-        WHERE t.status='interrupted'""").fetchall()
+        WHERE t.status='interrupted'""" + role_clause, role_args).fetchall()
     for row in rows:
         run = dict(row)
         steps = _step_rows(state, run["id"])

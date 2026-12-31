@@ -442,7 +442,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(state.policy.snapshot(NOW)['failure_count'], 0)
             self.assertEqual(state.list_schedules()[0]['failure_count'], 0)
             self.assertEqual(state.db.execute('SELECT count(*) FROM call_attempts').fetchone()[0], 0)
-            self.assertEqual(state.db.execute('PRAGMA user_version').fetchone()[0], 6)
+            self.assertEqual(state.db.execute('PRAGMA user_version').fetchone()[0], 7)
         finally:
             state.db.close()
 

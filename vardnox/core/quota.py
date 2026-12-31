@@ -203,9 +203,7 @@ def reserve(state, candidate, config: dict, *, now: float, run_id=None, task_id=
         if state.policy.reasons(now):
             raise QuotaError("daily_budget", "Daily call budget or policy gate reached")
         day = utc_day(now)
-        db.execute("INSERT OR IGNORE INTO policy_days(day) VALUES (?)", (day,))
-        db.execute("UPDATE policy_days SET used=used+1 WHERE day=?", (day,))
-        db.execute("UPDATE policy_state SET last_day=? WHERE id=1", (day,))
+        state.policy.charge_day(day)
         request_id = "req_" + uuid.uuid4().hex
         db.execute("""INSERT INTO transport_requests
             (request_id,task_id,run_id,step_id,candidate_alias,provider,model,pool_key,
@@ -319,9 +317,11 @@ def recover_inflight(state, now: float | None = None) -> int:
     """After a restart, uncertain in-flight requests keep reservations for review."""
     now = time.time() if now is None else now
     with state.write_transaction():
-        rows = state.db.execute(
-            "SELECT request_id FROM transport_requests WHERE phase IN ('reserved','sending')"
-        ).fetchall()
+        if state.role is None:
+            rows = state.db.execute("SELECT request_id FROM transport_requests WHERE phase IN ('reserved','sending')").fetchall()
+        else:
+            rows = state.db.execute("""SELECT r.request_id FROM transport_requests r LEFT JOIN runs n ON n.id=r.run_id
+                JOIN tasks t ON t.id=COALESCE(r.task_id,n.task_id) WHERE r.phase IN ('reserved','sending') AND t.queue_role=?""", (state.role,)).fetchall()
         for row in rows:
             state.db.execute("""UPDATE transport_requests SET phase='unknown',status='unknown',
                 error_code='interrupted',updated=? WHERE request_id=?""", (now, row["request_id"]))

@@ -63,7 +63,7 @@ def set_task(db, generation: str, task_id, deadline, progress: str, *,
         return
     db.execute("""UPDATE service_status SET current_task=?,task_started=?,task_deadline=?,
         progress=?,progress_changed=?,heartbeat=?,updated=?
-        WHERE role='worker' AND generation=? AND state='running'""",
+        WHERE role IN ('worker','worker-chat','worker-research') AND generation=? AND state='running'""",
                (task_id, now, deadline, progress, now, now, now, generation))
 
 
@@ -73,7 +73,7 @@ def clear_task(db, generation: str, *, now: float | None = None) -> None:
         return
     db.execute("""UPDATE service_status SET current_task=NULL,task_started=NULL,
         task_deadline=NULL,progress=NULL,progress_changed=NULL,heartbeat=?,updated=?
-        WHERE role='worker' AND generation=? AND state='running'""", (now, now, generation))
+        WHERE role IN ('worker','worker-chat','worker-research') AND generation=? AND state='running'""", (now, now, generation))
 
 
 def update_progress(db, task_id: int, progress: str, *, now: float | None = None) -> None:
@@ -81,7 +81,7 @@ def update_progress(db, task_id: int, progress: str, *, now: float | None = None
     if not _table_exists(db, "service_status"):
         return
     db.execute("""UPDATE service_status SET progress=?,progress_changed=?,updated=?
-        WHERE role='worker' AND current_task=? AND state='running'""",
+        WHERE role IN ('worker','worker-chat','worker-research') AND current_task=? AND state='running'""",
                (progress, now, now, task_id))
 
 
@@ -146,8 +146,8 @@ def snapshot(db, role: str, now: float | None = None, *,
     return result
 
 
-def worker_snapshot(db, now: float | None = None) -> dict:
-    return snapshot(db, "worker", now)
+def worker_snapshot(db, now: float | None = None, *, role=None) -> dict:
+    return snapshot(db, "worker" if role is None else "worker-" + role, now)
 
 
 def bridge_snapshot(db, now: float | None = None) -> dict:
