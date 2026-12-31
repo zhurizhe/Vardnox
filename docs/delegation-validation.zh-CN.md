@@ -2,7 +2,7 @@
 
 2026-12-30 · 基线 `8e8dbaf` + 本轮工作区改动。对应[产品需求](delegation-product.zh-CN.md)、[技术设计](delegation-design.zh-CN.md)、[开发计划](delegation-plan.zh-CN.md)、[验收用例](delegation-tests.zh-CN.md)。
 
-**结论摘要**　P0–P3 的离线实现与自动化验收已完成；真实外部环境（真实免费模型切换、真实 Slack 私信复验、真实平台只读连接）未在本轮执行，单列为未验证。未部署、未切换调度、未进行真实收费或发布。
+**结论摘要**　P0–P3 的离线实现与自动化验收已完成；2026-12-31 在 `vardnox-test` 隔离实例补做真实环境验收：真实 Slack 收件、回执、进展、终态、只读 `状态` 查询与真实 Kado 模型成功路径（I15 实联）通过，详见“真实环境验收”。真实免费模型切换、真实平台只读连接、主机级隔离与 X06 全链路仍未验证。未切换生产调度、未进行真实收费或发布。
 
 ## 环境与命令
 
@@ -21,7 +21,7 @@
 | P0-01 v3 迁移与隔离 | 离线 PASS | 旧库副本升级到当前结构版本 6（含 v4 投递 outbox、v5 委派、v6 额度表）；保留旧队列、审批与账本；重复/不兼容版本拒绝；只读入口不迁移。 | 真实旧库备份回退演练未在本轮重跑。 |
 | P0-02 状态与心跳 | 离线 PASS | 停 worker、无模型、日限用尽、心跳过期时仍可查询状态与原因；查询不产生任务/模型调用。 | 真实入口进程断线恢复未在本轮重跑。 |
 | P0-03 投递 outbox | 离线 PASS | 回执、进展、终态、核对提示分表/分版本持久化；429 遵守 Retry-After；发送中崩溃不重放；频道隔离与截短历史不入后续输入。 | 真实 Slack 收件与断线重连未在本轮重跑（前轮记录见 [handoff](handoff.zh-CN.md)）。 |
-| P0-04 安装版链路 | 离线模拟 PASS | CLI 入口 → 队列 → worker → 账本 → 投递替身串联；本轮未接真实 Slack/真实供应商。 | 真实私信实联未执行。 |
+| P0-04 安装版链路 | 安装版+实联 PASS（2026-12-31） | CLI 入口 → 队列 → worker → 账本 → 投递替身串联；`vardnox-test` 隔离实例实测真实 Slack 私信 #5/#6：回执 → 进展 → 终态按序投递到原线程，真实 Kado 回复与独立计算一致（`423`、`xondrav`）。 | 真实免费路由切换、真实平台只读与主机级隔离仍未验证；12-30 两条 `auth` 失败任务保留为旧凭据证据。 |
 | P1-05 能力与权限 | 离线 PASS | 版本化能力目录、步骤 schema 校验、批准根路径/软链接/字节预算检查、无 shell/外部写能力。 | 主机级独立 UID 隔离未重跑。 |
 | P1-06 自然语言与规划 | 离线 PASS | 讨论/引用/否定/仅方案/缺输入分类；规划 JSON 校验；单路由完整响应、数据分流、次数与金额预留、收费审批、请求计数。 | 真实免费模型规划与 A01 实联未执行（无真实凭据，未主动耗尽额度）。 |
 | P1-07 执行与恢复 | 离线 PASS | 证据收集、步骤重试与退避、调整计划、缺口与检查、中断恢复不重复外部动作、模型自报完成不替代交付物。 | 真实模型超时/半截流仅在替身中验证。 |
@@ -41,12 +41,14 @@
 - **P06**：仅完整查询可报未找到；分页缺失、延迟可见、限流、无权限、断线均记未知；恢复后迟到记录归入原项并标 `late_visible`，不自动补发或重试。
 - **P07**：安装版入口 + 受控本机只读接收器串联稿件包、素材核验、预检、收费模型审批与对账；稿件与远端标题含“立即发布/上传/写凭据”诱导文本，模型收到的是数据；接收器只收到 `GET /v1/records`，无 Authorization/Cookie、无写请求、写凭据值不出现在模型请求、结果或日志中。
 
-## 真实环境部署与阻塞（2026-12-31）
+## 真实环境验收（2026-12-31）
 
-- **部署**：`vardnox-test`（WSL2 Ubuntu 24.04）隔离目录 `~/.local/state/vardnox-delegation-accept.20261230`；venv 安装当前提交 `249eacd`（`slack.py` SHA-256 与仓库一致）；独立 Slack 应用（DM only，`channel_ids=[]`），`execution_enabled=true`、`timeout_seconds=120`、`daily_call_limit=10`、`failure_threshold=3`、`[browser].enabled=false`，未配置 `[models]`，模型沿用原生 Codex 配置（codex-cli 0.180.0，Kado `/v1/responses`，`KADO_API_KEY`）。`vardnox-delegation-bridge.service` 自 12-30 19:48 在线（期间多次 SDK 断线重连成功），`vardnox-delegation-worker.service` 自 12-30 20:02:20 运行。
-- **真实私信**：12-30 20:00:57 发送 `状态`，入口回复只读概况（等待 0、执行中 0、今日剩余 10 次、候选未配置）。20:01:51 / 20:01:56 收到两条真实私信任务 #1（4738 × 22 + 16）与 #2（2304 × 14 + 50）：均先收到回执 `Task #N · 已入队（queued）`，随后终态 `Task #N · failed` 回到原线程；`deliveries` 四条（2 回执 + 2 终态）均为 `sent`，`slack_messages.delivery=sent`。两条任务均为 `failed` / `auth`（`Codex exited with code 1.`），各占额 1 次（2026-12-30 UTC 日 used=2），失败计数 2/3，未触发暂停。
-- **根因**：Kado 凭据失效。12-31 以同一 `kado.env` 密钥直接请求 `POST https://api.kado.so/v1/responses` 返回 `401 invalid_api_key`（"Invalid or missing Kado AI API key."）；`GET /v1/models` 对该密钥返回 200，但对伪造密钥同样返回 200，不能作为有效性证据。同一密钥与同一 Codex 配置在 12-29 16:40（公开网页验收任务 #5）真实调用成功，失效发生在 12-29 16:40 至 12-30 20:01 之间。
-- **结论**：安装版的真实 Slack 收件、回执、终态与失败通知、只读 `状态` 查询已实测通过；真实模型成功路径受阻于凭据，需更换有效 `KADO_API_KEY`（或改用其他已授权供应商）后继续。真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、主机级隔离（X04/X05）与 X06 全链路仍未验证。
+- **部署**：`vardnox-test`（WSL2 Ubuntu 24.04）隔离目录 `~/.local/state/vardnox-delegation-accept.20261230`；venv 安装提交 `249eacd`（`slack.py` SHA-256 与仓库一致）；独立 Slack 应用（DM only，`channel_ids=[]`），`execution_enabled=true`、`timeout_seconds=120`、`daily_call_limit=10`、`failure_threshold=3`、`[browser].enabled=false`，未配置 `[models]`，模型沿用原生 Codex 配置（codex-cli 0.180.0，Kado `/v1/responses`，`KADO_API_KEY`）。`vardnox-delegation-bridge.service` 自 12-30 19:48 在线，`vardnox-delegation-worker.service` 运行中；`状态` 查询与 12-30 两条私信 #1/#2 的收件、回执、`failed` 终态投递均已实测。
+- **凭据失效与恢复**：12-30 20:01 两条真实任务 #1/#2 以 `auth` 失败（`Codex exited with code 1.`）。12-31 复核确认 `kado.env` 旧密钥请求 `POST /v1/responses` 返回 `401 invalid_api_key`（`GET /v1/models` 对任意密钥均返回 200，不能作有效性证据；同一密钥 12-29 16:40 仍成功）。12-31 12:06 用户提供新密钥，备份旧文件为 `kado.env.bak-20261231` 后更新并重启 worker；失败计数 2/3 未暂停，旧任务不自动重放。
+- **本地验证**：新凭据下任务 #3（1729 × 37 + 45）`succeeded`，耗时 20.2 秒，占额 1 次，模型返回 `63518`（真值 `64018`，链路成功但模型大数乘法算错）；任务 #4（19 × 27 + 6）`succeeded`，返回 `519` 正确。
+- **真实 Slack 私信（I15 实联）**：12-31 12:09 用户发送两条私信。任务 #5（23 × 18 + 9）`succeeded`，耗时 18.1 秒，回复 `423` 与独立计算一致；任务 #6（`vardnox` 倒序）`succeeded`，耗时 17.5 秒，回复 `xondrav` 与独立计算一致。两条均按 回执（`Task #N · 已入队（queued）`）→ 进展（`Task #N · 执行中`）→ 终态（`Task #N · succeeded` + 正文，`display_kind=full`）顺序投递到各自原线程，`deliveries` 记录均为 `sent`，`slack_messages.delivery=sent`，原线程各一终态。
+- **账本与状态**：2026-12-31 UTC 日 used=4（#3–#6 各 1 次），`failure_count=0`，`policy_days` 12-30 used=2 保留；SQLite `integrity_check` 为 `ok`；桥接 `connected`、worker `running`。
+- **结论**：安装版的真实 Slack 收件、回执、进展、终态与只读 `状态` 查询，以及真实 Kado 模型成功路径（I15 实联）已实测通过。仍未验证：真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、主机级隔离（X04/X05）、X06 全链路、F01–F11 业务样本与 D14 实际移交。
 
 ## 已知限制与后续
 

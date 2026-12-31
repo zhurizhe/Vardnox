@@ -302,8 +302,9 @@ browser acceptance is still pending. See [requirements](docs/requirements-next.z
 
 ## Delegation and read-only publishing assistance (offline)
 
-These features are implemented and covered by offline tests; real-provider,
-real-Slack and real-platform acceptance is still pending. See the
+These features are implemented and covered by offline tests; real Slack and
+real-provider acceptance passed in the isolated Linux acceptance instance on
+2026-12-31, while real-platform acceptance is still pending. See the
 [product requirements](docs/delegation-product.zh-CN.md),
 [design](docs/delegation-design.zh-CN.md),
 [test cases](docs/delegation-tests.zh-CN.md) and
