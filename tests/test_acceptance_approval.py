@@ -27,7 +27,11 @@ class Approvals(unittest.TestCase):
             f.send("新对话", **change)
         f.turn("next")
         self.assertIn("KEEP", f.prompt)
-        self.assertEqual((len(f.posts), len(f.state.status(None)), f.used), (2, 2, 2))
+        self.assertEqual((len(f.posts), len(f.state.status(None)), f.used), (4, 2, 2))
+        self.assertEqual(len(f.final(1)), 1)
+        self.assertEqual(len(f.final(2)), 1)
+        self.assertEqual(f.rows("SELECT task_id,state FROM deliveries WHERE category='receipt' ORDER BY task_id"),
+                         [(1, "sent"), (2, "sent")])
         root = f.turn("CHANNEL_ONLY", channel="C1")
         f.turn("same", channel="C1", thread=root)
         self.assertIn("CHANNEL_ONLY", f.prompt)
@@ -124,7 +128,11 @@ class Approvals(unittest.TestCase):
     def test_r4_03_sdk_channel_approval(self):
         f = Instance(self, "AP", sdk=True, channel_results=False)
         thread = f.wait_for_approval("C1")
-        self.assertEqual(f.posts[0]["channel"], "U1")
+        prompts = [p for p in f.posts if "允许 #1" in p["text"]]
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(prompts[0]["channel"], "U1")
+        self.assertEqual(f.posts[0]["channel"], "C1")
+        self.assertIn("已入队", f.posts[0]["text"])
         f.send("允许 #1", channel="D9", thread="99.0")
         f.tick()
         self.assertEqual(f.aliases, ["A"])
@@ -361,6 +369,8 @@ class Approvals(unittest.TestCase):
                 f = Instance(self, "AB", sdk=True)
                 f.send("first")
                 f.tick("FINAL_MARK")
+                f.bridge.deliver_one(f.state, f)  # receipt must not consume the terminal fault
+                self.assertEqual(f.rows("SELECT state FROM deliveries WHERE category='receipt'"), [("sent",)])
                 def send(**message):
                     if case == "429":
                         response = SlackResponse(client=None, http_verb="POST", api_url="mock", req_args={},

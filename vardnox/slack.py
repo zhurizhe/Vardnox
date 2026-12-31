@@ -507,7 +507,7 @@ def _task_status_reply(state: State, config: dict, binding, channel: str,
                        task_id: int, now: float) -> str:
     row = state.db.execute("""SELECT t.* FROM tasks t JOIN slack_messages m ON m.task_id=t.id
         WHERE t.id=? AND m.app_id=? AND m.team_id=? AND m.user_id=? AND m.bot_id=?
-          AND m.channel=? AND substr(m.channel,1,1)='D' AND m.kind IN ('chat','browser')""",
+          AND m.channel=? AND substr(m.channel,1,1)='D' AND m.kind IN ('chat','browser','delegation')""",
                            (task_id, *binding, channel)).fetchone()
     if row is None:
         return "该任务号不可查询。"

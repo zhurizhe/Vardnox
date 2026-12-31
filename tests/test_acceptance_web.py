@@ -681,7 +681,9 @@ class Joint(WebFixture):
         self.assertEqual(f.rows("SELECT task_id,candidate_alias,status FROM approvals"), [(4, "P", "pending")])
         self.assertEqual(f.observed[-1], f.observed[-2])
         self.assertEqual(f.site.count("navigate"), 5)
-        self.assertEqual(len(f.posts), 4)
+        self.assertEqual(len(f.posts), 8)
+        self.assertEqual(f.rows("SELECT task_id,state FROM deliveries WHERE category='receipt' ORDER BY task_id"),
+                         [(1, "sent"), (2, "sent"), (3, "sent"), (4, "sent")])
         self.assertIn("允许 #4", f.posts[-1]["text"])
         return f
 
@@ -711,10 +713,12 @@ class Joint(WebFixture):
                     f.clock.return_value = original.clock.return_value
                     f.answer = self.actor(f)
                     text = "允许 #4" if approve else "拒绝 #4"
-                    f.send(text, thread="200.000004", event_id="EvDecision")
+                    f.send(text, thread=f.rows("SELECT message_ts FROM approvals WHERE task_id=4")[0][0],
+                           event_id="EvDecision")
                     f.restart()
                     f.tick()
-                    f.send(text, thread="200.000004", event_id="EvDecision")
+                    f.send(text, thread=f.rows("SELECT message_ts FROM approvals WHERE task_id=4")[0][0],
+                           event_id="EvDecision")
                     f.restart()
                     f.tick()
                     f.deliver(3)

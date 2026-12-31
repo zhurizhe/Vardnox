@@ -117,6 +117,7 @@ class ModelServer:
 
     def close(self):
         self.httpd.shutdown()
+        self.httpd.server_close()
 
 
 class P1Base(unittest.TestCase):
@@ -233,6 +234,66 @@ max_requests = 200
 
     def task_status(self, task_id):
         return self.state.status(task_id)
+
+
+class DelegationStatusTests(P1Base):
+    def test_owner_queries_queued_and_unconfirmed_terminal_without_execution(self):
+        first = self.write_input("first.txt", "2026-01-05 01:00-02:00 UTC 活动甲\n")
+        second = self.write_input("second.txt", "2026-01-05 09:30-10:30 Asia/Shanghai 活动乙\n")
+        self.server.plan(SCHEDULE_PLAN)
+        thread = self.send(f"比较两份活动日程\n输入 first={first}\n输入 second={second}")
+        self.assertEqual(self.state.db.execute(
+            "SELECT kind FROM slack_messages WHERE task_id=1").fetchone()[0], "delegation")
+        self.send("状态 #1", thread=thread)
+        self.deliver()
+        self.assertIn("任务 #1 · 等待执行", self.state.db.execute(
+            "SELECT response FROM slack_queries ORDER BY id DESC LIMIT 1").fetchone()[0])
+        self.assertEqual(self.server.requests, [])
+        self.tick()
+        self.assertEqual(self.task_status(1)["status"], "succeeded")
+        with patch.object(self, "chat_postMessage", side_effect=TimeoutError("uncertain")):
+            self.deliver()
+        self.assertEqual(self.state.db.execute(
+            "SELECT state FROM deliveries WHERE task_id=1 AND category='terminal'"
+        ).fetchone()[0], "unconfirmed")
+        # Restart the actual bridge before checking the persisted terminal.
+        self.state.db.close()
+        self.state = State(self.home)
+        slack._prepare(self.state)
+        self.bridge = slack.Bridge(self.home, slack.load_slack_config(read_config(self.home)),
+                                   "B1", bot_user_id="UBOT")
+        before = len(self.server.requests)
+        budget = self.state.db.execute("SELECT * FROM policy_days").fetchall()
+        self.send("状态 #1", thread=thread)
+        self.deliver()
+        replies = [p["text"] for p in self.posts if p["text"].startswith("任务 #1 · 成功")]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("终态未确认", replies[0])
+        self.assertEqual(len(self.server.requests), before)
+        self.assertEqual(self.state.db.execute("SELECT * FROM policy_days").fetchall(), budget)
+        self.assertEqual(self.state.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 1)
+
+    def test_delegation_status_respects_dm_and_binding_boundaries(self):
+        self.send("读取公开页面并总结")
+        self.send("状态 #1", channel="D2")
+        self.deliver()
+        self.assertEqual(self.state.db.execute(
+            "SELECT response FROM slack_queries ORDER BY id DESC LIMIT 1").fetchone()[0],
+            "该任务号不可查询。")
+        previous = len(self.posts)
+        self.send("状态 #1", user="U2")
+        self.send("<@UBOT> 状态 #1", channel="C1")
+        self.deliver()
+        self.assertEqual(len(self.posts), previous)
+        # Simulate a stale route owned by another bot; it must remain hidden.
+        self.state.db.execute("UPDATE slack_messages SET bot_id='OTHER' WHERE task_id=1")
+        self.send("状态 #1")
+        self.deliver()
+        self.assertEqual(self.state.db.execute(
+            "SELECT response FROM slack_queries ORDER BY id DESC LIMIT 1").fetchone()[0],
+            "该任务号不可查询。")
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(self.state.db.execute("SELECT count(*) FROM tasks").fetchone()[0], 1)
 
 
 class CapabilityExecutionTests(P1Base):

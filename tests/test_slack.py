@@ -376,6 +376,7 @@ daily_call_limit = 1
                 body["url"] = "wss://example.invalid/secret"
             elif method == "chat.postMessage":
                 posts.append(args["json"])
+                body.update(ts="200.000001", channel=args["json"]["channel"])
             else:
                 self.fail(method)
             return {"status": 200, "headers": {}, "parsed_body": body}
@@ -393,7 +394,7 @@ daily_call_limit = 1
         self.enterContext(patch.object(SocketModeClient, "_run_current_session"))
         send = self.enterContext(patch.object(SocketModeClient, "send_message"))
         self.enterContext(patch.object(slack, "time", SimpleNamespace(
-            time=time.time, sleep=Mock(side_effect=KeyboardInterrupt))))
+            time=time.time, monotonic=time.monotonic, sleep=Mock(side_effect=KeyboardInterrupt))))
         env = dict(VARDNOX_SLACK_APP_TOKEN="xapp-test", VARDNOX_SLACK_BOT_TOKEN="xoxb-test")
         with patch.dict(os.environ, **env):
             result = self.call("slack", "check")
@@ -427,13 +428,14 @@ daily_call_limit = 1
                 serve()
         identity = {"team_id": "T1", "user_id": "U2", "bot_id": "B1"}
         # A return from connect() alone does not imply the asynchronous handshake opened.
-        wait = Mock(return_value=False)
+        clock = Mock(side_effect=[0, 0, 15])
+        sleep = Mock()
         with (patch.object(WebClient, "auth_test", return_value=identity),
               patch.object(SocketModeClient, "connect"),
-              patch.object(slack, "Event", return_value=SimpleNamespace(wait=wait))):
+              patch.object(slack, "time", SimpleNamespace(time=time.time, monotonic=clock, sleep=sleep))):
             with self.assertRaisesRegex(RuntimeError, "connection failed"):
                 serve()
-        wait.assert_called_once_with(15)
+        sleep.assert_called_once_with(0.1)
 
         # The SDK may have a socket object before/after a valid connection;
         # an open callback does not override the actual disconnected state.
@@ -444,7 +446,9 @@ daily_call_limit = 1
 
         with (patch.object(WebClient, "auth_test", return_value=identity),
               patch.object(SocketModeClient, "_run_current_session"),
-              patch.object(SocketModeClient, "connect", disconnected)):
+              patch.object(SocketModeClient, "connect", disconnected),
+              patch.object(slack, "time", SimpleNamespace(
+                  time=time.time, monotonic=Mock(side_effect=[0, 15]), sleep=Mock()))):
             with self.assertRaisesRegex(RuntimeError, "connection failed"):
                 serve()
         self.assertEqual(self.state.status(None), [])
@@ -457,18 +461,20 @@ daily_call_limit = 1
         identity = {"team_id": "T1", "user_id": "U2", "bot_id": "B1"}
         sock = SimpleNamespace(connected=True)
         events = []
+        clients = []
 
         def connect(client):
             self.assertEqual(client.ping_interval, 5)
             client.current_session = Mock(sock=sock)
             for listener in client.on_open_listeners:
                 listener(client.current_session)
-            for listener in client.on_error_listeners:
-                listener(client.current_session, OSError("sensitive socket URL"))
+            clients.append(client)
 
         def deliver(*args):
             events.append("deliver")
             if events.count("deliver") == 1:
+                for listener in clients[0].on_error_listeners:
+                    listener(clients[0].current_session, OSError("sensitive socket URL"))
                 sock.connected = False
                 return 0
             raise KeyboardInterrupt
@@ -483,7 +489,7 @@ daily_call_limit = 1
               patch.object(SocketModeClient, "connect", connect),
               patch.object(slack.Bridge, "deliver_one", side_effect=deliver),
               patch.object(slack.Bridge, "check_binding", side_effect=lambda: events.append("binding")),
-              patch.object(slack, "time", SimpleNamespace(time=time.time, sleep=sleep)),
+              patch.object(slack, "time", SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=sleep)),
               redirect_stdout(io.StringIO()),
               redirect_stderr(io.StringIO()) as err,
               self.assertRaises(KeyboardInterrupt)):
