@@ -2,7 +2,7 @@
 
 2026-12-30 · 基线 `8e8dbaf` + 本轮工作区改动。对应[产品需求](delegation-product.zh-CN.md)、[技术设计](delegation-design.zh-CN.md)、[开发计划](delegation-plan.zh-CN.md)、[验收用例](delegation-tests.zh-CN.md)。
 
-**结论摘要**　P0–P3 的离线实现与自动化验收已完成；2026-12-31 在 `vardnox-test` 隔离实例补做真实环境验收：真实 Slack 收件、回执、进展、终态、只读 `状态` 查询与真实 Kado 模型成功路径（I15 实联）通过，详见“真实环境验收”；主机资源限额（X05 部分）与按角色身份隔离（X04，受控替身）已实现并实测；新增委派只读网页采集能力 `web.fetch@1`，完成隔离步骤与真实公网验证。真实免费模型切换、真实平台只读连接与 X06 全链路仍未验证。未切换生产调度、未进行真实收费或发布。
+**结论摘要**　P0–P3 的离线实现与自动化验收已完成；2026-12-31 在 `vardnox-test` 隔离实例补做真实环境验收：真实 Slack 收件、回执、进展、终态、只读 `状态` 查询与真实 Kado 模型成功路径（I15 实联）通过，详见“真实环境验收”；主机资源限额（X05 部分）与按角色身份隔离（X04，受控替身）已实现并实测；新增委派只读网页采集能力 `web.fetch@1`（静态 HTTP）与 `web.browse@1`（真实 Chromium 执行 JavaScript），完成隔离步骤、真实公网与动态页验证。真实免费模型切换、真实平台只读连接与 X06 全链路仍未验证。未切换生产调度、未进行真实收费或发布。
 
 ## 环境与命令
 
@@ -86,9 +86,15 @@
 - **真实公网验证**：测试机临时实例（非隔离、`allow_network = true`、无 `web_endpoints`）经委派步骤抓取 `https://example.com/`：`succeeded`，标题 `Example Domain`，状态 200，`source_ref=https://example.com/`，正文 577 字节。
 - **边界**：仅做静态 HTTP GET（不执行 JavaScript）；动态渲染页面仍需既有 Slack 聊天路径的受控浏览器；DNS 校验后按主机名连接（与既有公开网页模式一致，未做连接级 IP 固定）；F01–F11 业务样本本身尚未逐项执行（能力已具备，真实数据源与样本待定）。
 
+## 浏览器渲染采集能力（web.browse@1，2026-12-31）
+
+- **实现**：新增能力 `web.browse@1`（`vardnox/core/browser_page.py`），复用既有受控公开网页会话（Playwright MCP + Chromium，经 `[browser]` 的 `command`/`args` 启动器，如 `run-browser` 降权到 vnxweb）。需 `[delegation] allow_network = true`、`[browser] enabled = true` 且配置启动器（如 `mode = "public_web"`）；URL 校验与 `web.fetch@1` 共用（公网 HTTPS 443 或 `web_endpoints` 白名单）；导航后等待动态渲染稳定、遇到登录墙停止、超时/错误映射为能力错误码（`login_required`、`not_found`、`navigation_error`、`empty_content` 等）；返回渲染后的 `text`、`title`、`url`/`source_ref`、`truncated`、`sha256`、`fetched_at`、`links`（最多 40）与 `rendered: true`，文本计入运行字节预算。会话目录经 `task_directory(..., isolated=True)` 管理，结束或崩溃后按既有回收逻辑清理进程组与输出目录。该能力与 `model.analyze@1` 一样由可信 worker 执行，浏览器子进程仍由配置的启动器以独立身份（vnxweb）运行。`WebSession` 增加可选 `url_validator`，默认行为不变。新增 `tests/test_web_browse.py` 4 项（渲染结果返回、开关/浏览器缺失拒绝、未批准 URL 在启动浏览器前拒绝、HTTP 错误映射）。
+- **主机验证（真实 Chromium）**：`vardnox-test` X04 实例配置 `[browser] enabled = true, mode = "public_web", command = "/opt/vardnox-browser/run-browser"`（Playwright MCP + Chromium 1260，vnxweb 身份）并启用 nft 出口限制。受控接收器 `/dynamic.html` 的正文由脚本在 600ms 后计算生成（源码不含结果字符串）：`web.browse@1` 经委派步骤执行 `succeeded`，标题「X04 动态页」、渲染文本 `JS-42-RENDERED`、`rendered=true`、`source_ref=http://127.0.0.1:18080/dynamic.html`；同一 URL 用 `web.fetch@1` 静态抓取仅得到 `X04 动态页 loading...`（无 JS 结果）。任务结束后无残留 Chromium/Playwright 进程，禁止监听收到 0 次连接，接收器日志仅 `/dynamic.html` 与 `/favicon.ico`。`vardnox check` 通过。
+- **边界**：`web.browse@1` 仅读取单页正文（不执行点击/输入等交互，交互仍走 Slack 聊天路径的 `web_action`）；`web.fetch@1` 仍为静态 HTTP GET；两者都未执行 F01–F11 具体业务样本。
+
 ## 已知限制与后续
 
 - 发布辅助核验/观察账本保存在 `home/runtime/publish/ledger.json`（单 worker 串行写入），未新增 SQLite 表；如后续需要多进程或审计查询可迁移入结构版本 7。
 - `publish.reconcile@1` 的网络只读查询需显式配置 `[delegation] allow_network = true` 与 `publish_endpoints` 来源白名单；仅 GET、不跟随重定向、不带凭据。
-- 真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、X06 完整串联、F01–F11 业务样本与 D14 实际移交仍为未验证项；X04/X05 为受控替身主机验证，模型传输仍在 worker 进程内；`web.fetch@1` 仅支持静态 HTTP GET（动态页面仍走 Slack 聊天路径的受控浏览器）；不因离线通过或部分主机验证而宣称已验收。
+- 真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、X06 完整串联、F01–F11 业务样本与 D14 实际移交仍为未验证项；X04/X05 为受控替身主机验证，模型传输仍在 worker 进程内；`web.fetch@1` 为静态 HTTP GET、`web.browse@1` 为浏览器单页渲染（无交互）；不因离线通过或部分主机验证而宣称已验收。
 - 原计划 11 个业务样本（F01–F11）与实际移交 D14 未在本轮执行。

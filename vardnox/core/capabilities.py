@@ -140,6 +140,12 @@ CATALOG: dict[str, Capability] = {
         ("url",),
         "Read one public HTTPS page or API (or an approved origin) with bounded size and redirects.",
     ),
+    "web.browse@1": Capability(
+        "web.browse@1", "network", ("personal", "public"), 60, "free", True,
+        {"url": _types(str)},
+        ("url",),
+        "Open one page in the controlled browser with JavaScript executed and return rendered text.",
+    ),
 }
 
 CAPABILITY_ID = re.compile(r"^[a-z][a-z0-9_.-]{0,40}@[1-9][0-9]*$")
@@ -208,7 +214,8 @@ class Context:
                  goal_inputs: dict, max_bytes: int, model_call=None, fetch=None,
                  now: float | None = None, allow_network: bool = False,
                  publish_endpoints: tuple[str, ...] = (),
-                 web_endpoints: tuple[str, ...] = ()):
+                 web_endpoints: tuple[str, ...] = (),
+                 browser=None, lock_fd: int | None = None):
         self.home = home
         self.run_id = run_id
         self.allowed_roots = [Path(root).resolve() for root in allowed_roots]
@@ -220,6 +227,8 @@ class Context:
         self.allow_network = allow_network
         self.publish_endpoints = tuple(publish_endpoints)
         self.web_endpoints = tuple(web_endpoints)
+        self.browser = browser
+        self.lock_fd = lock_fd
         self.used_bytes = 0
         self.run_dir = home / "runtime/delegation" / str(run_id)
         self.step_outputs: dict = {}
@@ -738,7 +747,13 @@ def _web_fetch(ctx: Context, args: dict) -> dict:
     return web_fetch.fetch(ctx, args)
 
 
+def _web_browse(ctx: Context, args: dict) -> dict:
+    from . import browser_page
+    return browser_page.browse(ctx, args)
+
+
 HANDLERS["web.fetch@1"] = _web_fetch
+HANDLERS["web.browse@1"] = _web_browse
 _register_publish()
 
 

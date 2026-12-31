@@ -1099,6 +1099,15 @@ def _error_code(exc: Exception) -> tuple[str, bool]:
     return "unknown", False
 
 
+def _browser_config(config: dict):
+    """Return the browser configuration for delegation browser steps, or None."""
+    try:
+        from .browser import load_browser_config
+        return load_browser_config(config)
+    except (ValueError, TypeError):
+        return None
+
+
 def _apply_adjustment(state, config, home, run: dict, dcfg: DelegationConfig,
                       plan: dict, steps: dict, failed_step: dict, error_code: str,
                       evidence: list[dict], data_class: str, model_hook, now: float) -> dict | None:
@@ -1507,7 +1516,8 @@ def execute_run(home: Path, state, job, timeout: int, *, config: dict,
                                         remaining_time, model_hook=model_hook, now=now),
             now=time.time(), allow_network=dcfg.allow_network,
             publish_endpoints=dcfg.publish_endpoints,
-            web_endpoints=dcfg.web_endpoints)
+            web_endpoints=dcfg.web_endpoints,
+            browser=_browser_config(config), lock_fd=lock_fd)
         for sid, previous_row in steps.items():
             if previous_row["status"] == "succeeded" and previous_row["result"]:
                 try:
@@ -1517,7 +1527,7 @@ def execute_run(home: Path, state, job, timeout: int, *, config: dict,
         try:
             from . import isolation
             iso = isolation.load_isolation_config(config)
-            if iso.enabled and step_def["cap"] != "model.analyze@1":
+            if iso.enabled and step_def["cap"] not in ("model.analyze@1", "web.browse@1"):
                 output, used_bytes = isolation.run_step(
                     iso, run_id=run_id, step=step_def, goal_inputs=goal_inputs,
                     step_outputs=ctx.step_outputs,

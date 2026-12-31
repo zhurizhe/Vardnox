@@ -238,11 +238,12 @@ def _snippet(text: str, marker: str) -> str:
 class WebSession:
     """Worker-side owner of the browser process, tool socket and trusted progress."""
 
-    def __init__(self, binding: dict, config, timeout: float):
+    def __init__(self, binding: dict, config, timeout: float, url_validator=None):
         self.query = binding.get("query") or ""
         self.seed_url = binding.get("seed_url")
         self.config = config
         self.timeout = timeout
+        self._validate_url = url_validator or validate_public_url
         self.token = secrets.token_hex(16)
         self.deadline = time.monotonic() + max(1.0, float(timeout))
         self.progress = binding.get("progress") or {}
@@ -419,7 +420,7 @@ class WebSession:
         if raw_url is None:
             raise ReaderUnavailable("invalid_page")
         try:
-            final_url = validate_public_url(raw_url)
+            final_url = self._validate_url(raw_url)
         except ValueError:
             raise ReaderUnavailable("unsupported_redirect") from None
         if status is not None and status >= 400:
@@ -471,7 +472,7 @@ class WebSession:
         if raw_url is None:
             raise ReaderUnavailable("invalid_page")
         try:
-            final_url = validate_public_url(raw_url)
+            final_url = self._validate_url(raw_url)
         except ValueError:
             raise ReaderUnavailable("unsupported_redirect") from None
         if status is not None and status >= 400:
@@ -601,7 +602,7 @@ class WebSession:
                 return {"ok": False, "error": "invalid_page"}
             url = item["url"]
         try:
-            url = validate_public_url(url)
+            url = self._validate_url(url)
         except ValueError as exc:
             return {"ok": False, "error": str(exc) if str(exc) in (
                 "https_required", "credentials_not_allowed", "port_not_allowed") else "invalid_page"}

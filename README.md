@@ -401,18 +401,26 @@ real-provider acceptance passed in the isolated Linux acceptance instance on
   off unless `[delegation] allow_network = true` and `publish_endpoints` lists
   the allowed origins; requests are GET-only, follow no redirects and carry no
   credentials.
-- **Read-only web collection**: `web.fetch@1` performs one bounded HTTP(S) GET
-  for a delegation step. It requires `[delegation] allow_network = true`;
-  targets must be public HTTPS on port 443 with no IP literal, credentials or
-  private/metadata host, unless the origin is explicitly listed in
-  `[delegation] web_endpoints` (which may use HTTP or private addresses for
-  controlled endpoints). Redirects are followed up to 3 hops with the same
-  validation per hop. The result carries `status`, `url`/`source_ref`, `title`,
-  plain `text` (HTML tags and scripts stripped; JSON/text kept), `sha256`,
-  `fetched_at`, `truncated`, `bytes` and `redirects`; raw size is capped at
-  512 KB, text at 100,000 characters, and bytes count against the run budget.
-  No credentials, cookies or request bodies are sent. It works inside the
-  optional `[isolation]` step launcher.
+- **Read-only web collection**: two delegation capabilities share
+  `[delegation] allow_network = true` and the same target rules — public HTTPS
+  on port 443 (no IP literal, credentials or private/metadata host) unless the
+  origin is explicitly listed in `[delegation] web_endpoints`:
+  - `web.fetch@1` performs one bounded static HTTP(S) GET (no JavaScript) for
+    pages and APIs. Redirects are followed up to 3 hops with the same
+    validation per hop; the result carries `status`, `url`/`source_ref`,
+    `title`, plain `text` (HTML tags and scripts stripped; JSON/text kept),
+    `sha256`, `fetched_at`, `truncated`, `bytes` and `redirects`; raw size is
+    capped at 512 KB, text at 100,000 characters, and bytes count against the
+    run budget. No credentials, cookies or request bodies are sent.
+  - `web.browse@1` opens one page in the controlled browser (Playwright MCP +
+    Chromium through the configured `[browser]` command, e.g. `mode =
+    "public_web"` with the `run-browser` launcher) so JavaScript-rendered
+    content is captured. It uses the same URL validation, waits for late
+    rendering, stops at login walls, returns rendered `text`, `title`,
+    `url`/`source_ref`, `truncated`, `sha256`, `fetched_at` and up to 40
+    links, and runs the browser process under its configured isolated role.
+    It is executed by the trusted worker (like `model.analyze@1`) rather than
+    the `[isolation]` step launcher.
 
 ## Failure gates and daily call limits
 
