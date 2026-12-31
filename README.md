@@ -169,6 +169,44 @@ and reload it; `systemctl --user show vardnox.service -p MemoryMax,CPUQuotaPerSe
 time, request, page, byte and item limits remain application-level settings
 (`timeout_seconds`, `[delegation]` limits, browser limits).
 
+### Role isolation (optional)
+
+By default the worker runs capability steps in-process and starts Codex as its
+own user. With an explicit `[isolation]` table it runs those roles through
+launchers under separate unprivileged identities and fails closed when a
+launcher or workspace is missing:
+
+```toml
+[isolation]
+enabled = true
+step_launcher = ["/opt/vardnox-isolation/run-step"]
+model_launcher = ["/opt/vardnox-isolation/run-model"]
+step_home = "/var/lib/vardnox-isolation/step"
+model_scratch = "/var/lib/vardnox-isolation/scratch"
+```
+
+- `step_launcher` runs one capability step per call: the worker writes a JSON
+  request to stdin and reads one JSON response (`{"ok": true, "output": {...},
+  "used_bytes": N}` or `{"ok": false, "code": "...", "message": "...",
+  "retryable": false}`). The launcher is expected to run
+  `python -m vardnox step-run` under a dedicated unprivileged UID with a clean
+  environment. The worker validates the response strictly, commits the result
+  itself, and rejects reserved control fields in outputs (`task_id`, `run_id`,
+  `approval`, `quota`, `destination`, `delivery`, `policy`, `limits`, ...) with
+  `isolation_violation`. `report.render` and publishing ledgers are written
+  under `step_home` by the step role.
+- `model_launcher` is prefixed to the Codex command (for example
+  `run-model codex exec ...`). It should drop to a separate UID with a clean
+  environment and its own credentials; the reply is written into a per-call
+  scratch directory (`1733`) under `model_scratch`.
+- Fail closed: with `enabled = true`, a missing or non-executable launcher,
+  missing `step_home` or missing `model_scratch` makes `check` fail and refuses
+  the affected capability (`isolation_unavailable`) instead of falling back to
+  the worker's identity. The worker's own database, backup and home stay
+  private (`0700` home and `tasks/`, `0600` SQLite files).
+- Without `[isolation]` (the default) behaviour is unchanged. Restricted
+  browser modes keep their own `[browser] command` launcher.
+
 ## Configure and check the harness
 
 `init` writes these defaults to new `config.toml` files; when Codex is found

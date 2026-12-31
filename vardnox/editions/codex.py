@@ -12,6 +12,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from ..core._task_files import task_directory
+from ..core import isolation
 from ..core.browser import MCP_SERVER_NAME, Browser, session_slot
 from ..core.errors import PageUnavailable, TaskFailure
 
@@ -112,9 +113,11 @@ def _check_mcp(executable: str, flags: list[str], config: dict[str, str],
 
 
 class Codex:
-    def __init__(self, executable: str, browser: Browser | None = None):
+    def __init__(self, executable: str, browser: Browser | None = None,
+                 isolation_config: isolation.IsolationConfig | None = None):
         self.executable = executable
         self.browser = browser or Browser()
+        self.isolation = isolation_config or isolation.IsolationConfig()
         self._checked = None
 
     def _probe(self, *args: str) -> str:
@@ -140,6 +143,10 @@ class Codex:
         stamp = (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size)
         if not os.access(self.executable, os.X_OK):
             raise RuntimeError(f"Not executable: {self.executable}")
+        if self.isolation.enabled:
+            # Fail closed: an enabled isolation configuration with a missing
+            # launcher must not silently fall back to the worker's identity.
+            isolation.preflight(self.isolation, step=False, model=True)
         if self._checked is None:
             version = re.search(r"(?m)^codex-cli (\S+)", self._probe("--version"))
             if not version:
@@ -188,6 +195,10 @@ class Codex:
 
     def _run(self, prompt: str, workspace: Path, timeout: int, *,
              lock_fd: int, home: Path, model_overrides=()) -> str:
+        if self.isolation.enabled:
+            with isolation.model_scratch_dir(self.isolation) as tmp:
+                return self._invoke(prompt, workspace, timeout, tmp, list(model_overrides),
+                                    lock_fd=lock_fd, home=home, isolated=True)
         with task_directory(home, lock_fd) as tmp:
             overrides = list(model_overrides) + self.browser.codex_overrides(tmp)
             return self._invoke(prompt, workspace, timeout, tmp, overrides,
@@ -260,15 +271,26 @@ class Codex:
 
     def _invoke(self, prompt: str, workspace: Path, timeout: int, tmp: Path,
                 overrides: list[tuple[str, str]], *, lock_fd: int, home: Path,
-                restricted: bool = False) -> str:
+                restricted: bool = False, isolated: bool = False) -> str:
         output = tmp / "reply.txt"
-        output.touch(mode=0o600)
         command = [
             self.executable, "exec", "--ephemeral", "--sandbox", "read-only",
             "--skip-git-repo-check",
         ]
         flags = [arg for key, value in overrides for arg in ("-c", f"{key}={value}")]
         env = None
+        cwd = workspace
+        if isolated:
+            # The model role runs through its launcher with a clean environment
+            # and writes the reply into the scratch directory. The worker never
+            # passes its own environment or identity to the model process.
+            if not isolation.launcher_ready(self.isolation.model_launcher):
+                raise TaskFailure("isolation_unavailable",
+                                  "Isolation model launcher is unavailable.")
+            command = [*self.isolation.model_launcher, *command]
+            cwd = tmp
+        else:
+            output.touch(mode=0o600)
         if restricted:
             deadline = time.monotonic() + timeout
             workspace = tmp / "profile"
@@ -281,7 +303,7 @@ class Codex:
         with tempfile.TemporaryFile() as stderr, _parent_watch() as watch, subprocess.Popen(
             [sys.executable, str(Path(__file__).with_name("_wait.py")),
              str(lock_fd), str(watch), str(home), tmp.name, *command],
-            cwd=workspace, env=env, start_new_session=True, pass_fds=(lock_fd, watch),
+            cwd=cwd, env=env, start_new_session=True, pass_fds=(lock_fd, watch),
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
         ) as process:
             try:

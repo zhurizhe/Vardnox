@@ -1502,7 +1502,18 @@ def execute_run(home: Path, state, job, timeout: int, *, config: dict,
                 except ValueError:
                     pass
         try:
-            output = capabilities.execute_step(ctx, step_def)
+            from . import isolation
+            iso = isolation.load_isolation_config(config)
+            if iso.enabled and step_def["cap"] != "model.analyze@1":
+                output, used_bytes = isolation.run_step(
+                    iso, run_id=run_id, step=step_def, goal_inputs=goal_inputs,
+                    step_outputs=ctx.step_outputs,
+                    allowed_roots=[Path(p) for p in dcfg.allowed_roots],
+                    max_bytes=remaining_bytes, allow_network=dcfg.allow_network,
+                    publish_endpoints=dcfg.publish_endpoints, timeout=remaining_time)
+                ctx.used_bytes = used_bytes
+            else:
+                output = capabilities.execute_step(ctx, step_def)
             items_used = _count_items(output)
             remaining_items = max(0, limits.get("max_items", 0) - used.get("items", 0))
             if items_used > remaining_items:

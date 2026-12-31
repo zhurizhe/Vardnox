@@ -2,7 +2,7 @@
 
 2026-12-30 · 基线 `8e8dbaf` + 本轮工作区改动。对应[产品需求](delegation-product.zh-CN.md)、[技术设计](delegation-design.zh-CN.md)、[开发计划](delegation-plan.zh-CN.md)、[验收用例](delegation-tests.zh-CN.md)。
 
-**结论摘要**　P0–P3 的离线实现与自动化验收已完成；2026-12-31 在 `vardnox-test` 隔离实例补做真实环境验收：真实 Slack 收件、回执、进展、终态、只读 `状态` 查询与真实 Kado 模型成功路径（I15 实联）通过，详见“真实环境验收”；主机资源限额（X05 部分：CPU、内存、进程、磁盘、日志、时间）已实现并在测试机实测，详见“主机资源限额验证”。真实免费模型切换、真实平台只读连接、按角色身份隔离（X04）与 X06 全链路仍未验证。未切换生产调度、未进行真实收费或发布。
+**结论摘要**　P0–P3 的离线实现与自动化验收已完成；2026-12-31 在 `vardnox-test` 隔离实例补做真实环境验收：真实 Slack 收件、回执、进展、终态、只读 `状态` 查询与真实 Kado 模型成功路径（I15 实联）通过，详见“真实环境验收”；主机资源限额（X05 部分）与按角色身份隔离（X04，受控替身）已实现并实测，详见相应小节。真实免费模型切换、真实平台只读连接与 X06 全链路仍未验证。未切换生产调度、未进行真实收费或发布。
 
 ## 环境与命令
 
@@ -64,11 +64,24 @@
   - 时间：`timeout_seconds=12`，替身睡 60 秒，任务 12.0 秒 `failed`/`timeout`，进程组被终止，无残留进程。
   - 请求/页数/输出上限：属应用级限额（`max_requests`、`max_bytes`、`max_items`、浏览器 `max_pages`/`max_actions`、远端响应 1MB、回复截短），由既有离线用例覆盖，本次未在主机重测。
   - 收尾：卸载 `vardnox.service` 并删除测试文件（`big.bin`、`proc-note.txt`、`disk-note.txt`），无残留进程或单元，其他验收服务未受影响。
-- **边界**：本项只覆盖 X05 的主机资源限额（受控替身、单 worker 单元）。X04 要求的按角色独立身份、子进程经限定接口提交结果、跨任务越权提交拒绝与缺隔离时拒绝启动仍未实现；入口与 worker 资源独立保留未在同一实例实测（测试机桥接为独立进程/单元）。
+- **边界**：本项只覆盖 X05 的主机资源限额（受控替身、单 worker 单元）。按角色身份隔离（X04）已在同日另行实现并实测，见下节；入口与 worker 资源独立保留未在同一实例实测（测试机桥接为独立进程/单元）。
+
+## 主机级身份隔离验证（X04，2026-12-31）
+
+- **实现**：新增 `vardnox/core/isolation.py` 与可选 `[isolation]` 配置（`enabled`、`step_launcher`、`model_launcher`、`step_home`、`model_scratch`），以及内部命令 `vardnox step-run`。启用后：委派能力步骤经 `step_launcher` 在独立低权限身份的子进程中执行（JSON stdin/stdout 协议，worker 严格校验并自行提交结果，拒绝 `task_id`/`approval`/`quota`/`destination`/`delivery`/`policy`/`limits` 等保留控制字段，违规记 `isolation_violation`）；Codex 模型调用经 `model_launcher` 以独立身份、干净环境运行，回复写入 `model_scratch` 下的临时目录（`1733`）；启动器、工作目录或 scratch 缺失时 `check` 失败且对应能力拒绝启动（`isolation_unavailable`），不回退到 worker 身份。`State` 打开数据库时将 `tasks/` 置 `0700`、SQLite 文件置 `0600`。新增 `tests/test_isolation.py` 13 项；全量 389 项测试通过（25 项跳过）。
+- **测试环境**：`vardnox-test`；独立系统用户 `vnxstep`（uid 997）、`vnxmodel`（uid 995），既有浏览器角色 `vnxweb`（uid 999）；`/opt/vardnox-isolation/` 下 root 所有的 `run-step`（`sudo -n -u vnxstep env -i ... python3 -m vardnox step-run`）、`run-model`（`sudo -n -u vnxmodel env -i ... "$@"`）、`tamper-step`（伪造提交）与受控 harness 替身 `fake-codex`；实例 `~/.local/state/vardnox-x04-20261231`；共享输入 `/var/lib/vardnox-x04/shared`（0644，vnxstep 可读）、`step/` 归 vnxstep、`scratch/` 归 worker。nftables 表 `inet vardnox_x04`：三个角色 UID 仅放行到 `127.0.0.1:18080`（受控只读接收器），其余出站全部 `drop` 并计数；`127.0.0.1:18081` 为禁止目标监听。
+- **实测结果**：
+  - 模型角色：普通聊天任务 `succeeded`；替身回报 `uid=euid=995`、cwd 为 `model_scratch/run-*` 临时目录，对数据库读/写、备份读/写、列出 worker home 全部 `PermissionError:13`。worker 为 uid 1000；数据库 `0600`、`tasks/` 与 home 均 `0700`。
+  - 步骤角色：委派运行 #1（`file.read@1` → `publish.reconcile@1` → `report.render@1`）`succeeded`；生成的 `report.md` 与 `publish/ledger.json` 属主均为 uid 997；对账经 `GET http://127.0.0.1:18080/v1/records` 命中 `published`（接收器记录 1 次请求），文档正文经协议返回并提交到运行结果。
+  - 越权提交：`tamper-step` 返回带 `approval=approved`、`task_id=1`、`quota`、`destination`、`status=succeeded` 的伪造响应 → 任务 `failed`/`isolation_violation`；`approvals` 0→0、`policy_days` 不变、`call_attempts` 不变、旧任务与旧运行记录逐项一致，仅产生一条正常的 `task_failed` 计数事件（失败计数 1，未产生任何审批/额度/目的地变更）。
+  - 关闭隔离：`step_launcher` 指向不存在路径 → 委派任务 `failed`/`isolation_unavailable`；`model_launcher` 缺失 → worker 以 rc=1 退出并报 `Isolation model launcher is missing or not executable`，聊天任务保持 `queued` 未被以 worker 身份执行。
+  - 角色探针：`vnxstep`/`vnxmodel`/`vnxweb` 真实 UID 分别 997/995/999；三者读/写数据库与备份、列 home 均 `PermissionError:13`；访问禁止目标 `127.0.0.1:18081` 与 `198.18.0.3:80` 全部超时，nft 丢弃计数分别 +4/+7/+4 包，禁止监听收到 0 次连接；`vnxstep` 与 `vnxweb` 访问允许接收器返回 200，`vnxmodel` 被丢弃（`URLError`）；三者 `sudo -n true` 均 rc=1（无管理员权限）。
+  - 收尾：删除 nft 表、停止接收器，无残留进程；其他验收服务未受影响。
+- **边界**：模型角色使用受控 harness 替身，未消耗真实模型；委派的 `model.analyze@1` 与 HTTP 模型传输仍在可信 worker 进程内执行（未拆为独立传输子进程）；受限浏览器模式沿用既有 `[browser] command`（vnxweb）启动器；步骤输出目录归步骤身份私有（`report.md` 在 `step_home` 下 0700 目录，正文随运行结果返回）；worker 崩溃时 `model_scratch` 临时目录未做自动回收；X06、F01–F11、P07 真实平台与 D14 仍未执行。
 
 ## 已知限制与后续
 
 - 发布辅助核验/观察账本保存在 `home/runtime/publish/ledger.json`（单 worker 串行写入），未新增 SQLite 表；如后续需要多进程或审计查询可迁移入结构版本 7。
 - `publish.reconcile@1` 的网络只读查询需显式配置 `[delegation] allow_network = true` 与 `publish_endpoints` 来源白名单；仅 GET、不跟随重定向、不带凭据。
-- 真实免费模型切换（M09/M11/M16）、真实平台只读连接、按角色身份隔离（X04）、X05 的请求/页数/输出主机实测与 X06 完整串联仍为未验证项；不因离线通过或部分主机验证而宣称已验收。
+- 真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、X06 完整串联、F01–F11 业务样本与 D14 实际移交仍为未验证项；X04/X05 为受控替身主机验证，模型传输仍在 worker 进程内；不因离线通过或部分主机验证而宣称已验收。
 - 原计划 11 个业务样本（F01–F11）与实际移交 D14 未在本轮执行。

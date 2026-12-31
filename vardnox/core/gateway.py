@@ -157,7 +157,11 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     worker.add_argument("--execute", action="store_true", required=True,
                         help="allow real harness calls, which can consume quota")
     worker.add_argument("--once", action="store_true", help="process at most one due task")
+    commands.add_parser("step-run", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.command == "step-run":
+        from . import isolation
+        return isolation.cli_step_run()
     # These credentials belong only to the standalone bridge, never child processes.
     app_token = os.environ.pop("VARDNOX_SLACK_APP_TOKEN", "")
     bot_token = os.environ.pop("VARDNOX_SLACK_BOT_TOKEN", "")
@@ -183,11 +187,13 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     if args.command == "check":
         from ..slack import load_slack_config
         from .limits import load_limits
+        from .isolation import load_isolation_config
         config = read_config(home)
         load_slack_config(config)
         load_policy(config)
         load_models_config(config)
         load_limits(config)
+        load_isolation_config(config)
         print(load_harness(config).check())
         return
     if args.command == "preview":
@@ -198,7 +204,9 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
         execution_timeout(config)
         load_policy(config)
         from .limits import load_limits
+        from .isolation import load_isolation_config
         load_limits(config)
+        load_isolation_config(config)
         load_harness(config).check()
         current_timeout(home, config.get("harness"), config.get("browser"))
         path = service.install(home, config)

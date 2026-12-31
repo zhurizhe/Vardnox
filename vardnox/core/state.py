@@ -1,6 +1,7 @@
 """SQLite task history. A single worker owns all running tasks."""
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -15,7 +16,17 @@ CURRENT_SCHEMA = 6
 
 class State:
     def __init__(self, home: Path, *, migrate: bool = True):
-        self.db = sqlite3.connect(home / "tasks/state.sqlite3", isolation_level=None)
+        database = home / "tasks/state.sqlite3"
+        self.db = sqlite3.connect(database, isolation_level=None)
+        if migrate:
+            # The database belongs to the trusted worker identity only.
+            try:
+                os.chmod(home / "tasks", 0o700)
+                for path in (database, Path(str(database) + "-wal"), Path(str(database) + "-shm")):
+                    if path.exists():
+                        os.chmod(path, 0o600)
+            except OSError:
+                pass
         self.db.row_factory = sqlite3.Row
         self.policy = Policy(self.db)
         self.approval_timeout = 600

@@ -24,6 +24,7 @@ HINTS = {
     "browser_denied": "The browsing authorization was revoked or does not cover this task.",
     "browser_unavailable": "Page-level read failure; the task was cancelled without a model answer.",
     "browser_preflight": "Restricted browser preflight failed; fix the browser runtime, then submit the browsing request again.",
+    "isolation_unavailable": "Isolation launcher or workspace is unavailable; restore the configured isolation facility and retry.",
     "unknown": "Inspect the harness and workspace before resubmitting.",
 }
 

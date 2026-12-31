@@ -25,5 +25,7 @@ def load_harness(config: dict) -> Harness:
         raise ValueError(f"Harness executable missing or not executable: {command}")
 
     from .codex import Codex
+    from ..core.isolation import load_isolation_config
 
-    return Codex(os.path.abspath(path), Browser(load_browser_config(config)))
+    return Codex(os.path.abspath(path), Browser(load_browser_config(config)),
+                 load_isolation_config(config))
