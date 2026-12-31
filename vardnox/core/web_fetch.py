@@ -181,7 +181,13 @@ def fetch(ctx, args: dict) -> dict:
             raise CapabilityError("timeout", "Web fetch timed out")
         try:
             status, headers, raw = _request(current, remaining)
-        except (OSError, TimeoutError, http.client.HTTPException, ssl.SSLError):
+        except ssl.SSLCertVerificationError:
+            raise CapabilityError("tls_certificate", "Web certificate verification failed") from None
+        except TimeoutError:
+            raise CapabilityError("timeout", "Web fetch timed out", retryable=True) from None
+        except ssl.SSLError:
+            raise CapabilityError("tls", "Web TLS connection failed", retryable=True) from None
+        except (OSError, http.client.HTTPException):
             raise CapabilityError("network", "Web request failed", retryable=True) from None
         location = headers.get("location")
         if status in (301, 302, 303, 307, 308) and location:

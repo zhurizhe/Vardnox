@@ -305,7 +305,7 @@ def _rules_from_value(parsed, platform, version, digest, name) -> dict:
         raise CapabilityError("invalid_rules", "Rules must be a JSON object")
     known_keys = {"platform", "version", "required_fields", "max_chars", "max_media",
                   "max_media_bytes", "allowed_media_types", "title_max_chars",
-                  "body_max_chars", "required_media"}
+                  "body_max_chars", "body_max_bytes", "title_max_bytes", "required_media"}
     if set(parsed) - known_keys:
         raise CapabilityError("invalid_rules", "Rules contain unsupported keys")
     rule_platform = parsed.get("platform")
@@ -511,6 +511,8 @@ def _preflight_snapshot(manifest: dict, rules_info: dict, rules_version) -> str:
         "rules_digest": rules_info.get("digest"),
         "rules_version": rules_version,
     }
+    if "body_max_bytes" in (rules_info.get("rules") or {}):
+        snapshot["body_bytes"] = manifest.get("body_bytes")
     return _sha(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 
 
@@ -563,7 +565,7 @@ def _publish_preflight(ctx, args: dict) -> dict:
             if isinstance(body_chars, int) and body_chars > rules["max_chars"]:
                 issues.append({"code": "exceeds_max_chars", "field": "body",
                                "actual": body_chars, "limit": rules["max_chars"]})
-        else:
+        elif "body_max_chars" not in rules and "body_max_bytes" not in rules:
             uncertainties.append("max_chars_unknown")
         if "body_max_chars" in rules and isinstance(body_chars, int) and body_chars > rules["body_max_chars"]:
             issues.append({"code": "exceeds_body_max_chars", "field": "body",
@@ -572,6 +574,24 @@ def _publish_preflight(ctx, args: dict) -> dict:
         if "title_max_chars" in rules and len(title) > rules["title_max_chars"]:
             issues.append({"code": "exceeds_title_max_chars", "field": "title",
                            "actual": len(title), "limit": rules["title_max_chars"]})
+        # Platform limits may be UTF-8 bytes rather than Unicode characters.
+        # The package records exact encoded body bytes; do not infer them from
+        # a character count or silently pass a legacy manifest without bytes.
+        missing_byte_count = False
+        for rule_key, field, actual in (
+                ("body_max_bytes", "body", manifest.get("body_bytes")),
+                ("title_max_bytes", "title", len(title.encode("utf-8")))):
+            if rule_key not in rules:
+                continue
+            limit = rules[rule_key]
+            if type(limit) is not int or limit < 1:
+                raise CapabilityError("invalid_rules", f"{rule_key} must be a positive integer")
+            if type(actual) is not int or actual < 0:
+                uncertainties.append(f"{field}_bytes_unknown")
+                missing_byte_count = True
+            elif actual > limit:
+                issues.append({"code": f"exceeds_{rule_key}", "field": field,
+                               "actual": actual, "limit": limit})
         media = manifest.get("media") or []
         if "max_media" in rules:
             if not isinstance(rules["max_media"], int) or rules["max_media"] < 0:
@@ -602,7 +622,7 @@ def _publish_preflight(ctx, args: dict) -> dict:
         if manifest.get("scheduled_in_past"):
             issues.append({"code": "scheduled_in_past", "field": "scheduled_time",
                            "actual": manifest.get("scheduled_utc"), "limit": None})
-        status = "issues" if (missing or issues) else "passed"
+        status = "issues" if (missing or issues) else ("unverified" if missing_byte_count else "passed")
     snapshot_key = _preflight_snapshot(manifest, rules_info, rules_version)
     scope = f"{platform}|{manifest.get('manuscript_id') or manifest.get('body_sha256', '')[:16]}"
     ledger = _load_ledger(ctx)

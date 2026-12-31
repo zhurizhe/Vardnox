@@ -906,10 +906,47 @@ def _check_deadline(state, run: dict, now: float) -> float | None:
     return deadline
 
 
+def _periodic_health(result: dict) -> tuple[bool, str | None]:
+    if result.get("coverage") != "complete":
+        return False, result.get("error_code") or "incomplete"
+    final = result.get("final")
+    if capabilities._http_observation(final):
+        code = final["status"]
+        if not 200 <= code < 300:
+            return False, f"http_{code}"
+    return True, None
+
+
+def _record_periodic_health(state, run, result):
+    """Classify incident/recovery independently of the last complete data baseline."""
+    if run.get("rule_id") is None or run.get("window_end") is None:
+        return
+    healthy, reason = _periodic_health(result)
+    row = state.db.execute(
+        """SELECT window_end, result FROM runs WHERE rule_id=? AND id<>?
+           AND window_end IS NOT NULL AND result IS NOT NULL
+           AND status IN ('succeeded','partial','failed')
+           ORDER BY window_end DESC, id DESC LIMIT 1""", (run["rule_id"], run["id"])).fetchone()
+    previous = None
+    late = bool(row is not None and row["window_end"] >= run["window_end"])
+    if row is not None and not late:
+        try:
+            previous, _ = _periodic_health(json.loads(row["result"]))
+        except (ValueError, TypeError, AttributeError):
+            pass
+    transition = ("late" if late else
+                  "recovery" if healthy and previous is False else
+                  "anomaly" if not healthy and previous is not False else
+                  "unchanged")
+    result["health"] = {"healthy": healthy, "reason": reason, "transition": transition}
+
+
 def _finish_run(state, run: dict, task_id: int, *, status: str, result: dict,
                 error_code: str | None = None, now: float | None = None) -> None:
     now = time.time() if now is None else now
     with state.write_transaction():
+        if status in ("succeeded", "partial", "failed"):
+            _record_periodic_health(state, run, result)
         state.db.execute("""UPDATE runs SET status=?,result=?,error_code=?,updated=?
             WHERE id=?""", (status, json.dumps(result, ensure_ascii=False), error_code, now,
                             run["id"]))
@@ -973,6 +1010,11 @@ def _render_result(result: dict) -> str:
             body = "\n".join(lines)
             if result.get("coverage") == "partial":
                 body = "部分取得（有缺口）：\n" + body
+    health = result.get("health") or {}
+    if health.get("transition") == "anomaly":
+        body = f"异常：{health.get('reason')}\n" + body
+    elif health.get("transition") == "recovery":
+        body = "已恢复。\n" + body
     return body
 
 
@@ -1174,8 +1216,33 @@ def _update_baseline(state, run: dict, final: dict, coverage: str, now: float):
     key = f"rule:{run['rule_id']}"
     if not isinstance(final, dict):
         return None
-    current_items = final.get("conflicts") if isinstance(final.get("conflicts"), list) else (
-        final.get("items") if isinstance(final.get("items"), list) else [])
+    if isinstance(final.get("conflicts"), list):
+        current_items = final["conflicts"]
+    elif isinstance(final.get("items"), list):
+        current_items = final["items"]
+    elif capabilities._http_observation(final):
+        # A probe's status is itself the observed data. Response body and
+        # variable timing are retained in the run, not used as health changes.
+        current_items = [{"id": final["url"], "http_status": final["status"]}]
+    else:
+        # No collection is not an empty collection. Do not erase a baseline.
+        return None
+
+    def comparison(item):
+        # Collection provenance is retained in the snapshot and evidence but
+        # should not be mistaken for changes to the underlying business data.
+        return {k: v for k, v in item.items()
+                if k not in ("fetched_at", "retrieved_at", "observed_at")}
+
+    def identity(item):
+        ident = item.get("id")
+        if ident is None:
+            ident = item.get("start_utc")
+        if ident is None:
+            ident = item.get("key")
+        if ident is None:
+            ident = json.dumps(comparison(item), sort_keys=True, ensure_ascii=False)
+        return str(ident)
     snapshot = json.dumps(current_items, ensure_ascii=False, sort_keys=True)
     row = state.db.execute("SELECT * FROM run_baselines WHERE key=?", (key,)).fetchone()
     previous_items = []
@@ -1187,18 +1254,16 @@ def _update_baseline(state, run: dict, final: dict, coverage: str, now: float):
     cur_map = {}
     for item in current_items:
         if isinstance(item, dict):
-            ident = item.get("id") or item.get("start_utc") or json.dumps(item, sort_keys=True, ensure_ascii=False)
-            cur_map[str(ident)] = item
+            cur_map[identity(item)] = item
     prev_map = {}
     for item in previous_items:
         if isinstance(item, dict):
-            ident = item.get("id") or item.get("start_utc") or json.dumps(item, sort_keys=True, ensure_ascii=False)
-            prev_map[str(ident)] = item
+            prev_map[identity(item)] = item
     added = [cur_map[k] for k in cur_map if k not in prev_map]
     removed = [prev_map[k] for k in prev_map if k not in cur_map]
     changed = [{"key": k, "before": prev_map[k], "after": cur_map[k]}
-               for k in cur_map if k in prev_map and json.dumps(cur_map[k], sort_keys=True, ensure_ascii=False)
-               != json.dumps(prev_map[k], sort_keys=True, ensure_ascii=False)]
+               for k in cur_map if k in prev_map and json.dumps(comparison(cur_map[k]), sort_keys=True, ensure_ascii=False)
+               != json.dumps(comparison(prev_map[k]), sort_keys=True, ensure_ascii=False)]
     window_end = run.get("window_end")
     newer = row is None or window_end is None or row["window_end"] is None or window_end >= row["window_end"]
     diff = {"added": added, "removed": removed, "changed": changed,

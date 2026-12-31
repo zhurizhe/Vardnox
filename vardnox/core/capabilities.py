@@ -748,11 +748,27 @@ def _data_dedupe(ctx: Context, args: dict) -> dict:
     return {"items": output, "count": len(output), "original_count": len(items)}
 
 
+def _http_observation(value: dict) -> bool:
+    """Recognize a web.fetch result, not arbitrary user JSON containing status."""
+    return (isinstance(value, dict) and type(value.get("status")) is int
+            and isinstance(value.get("url"), str)
+            and isinstance(value.get("content_type"), str)
+            and isinstance(value.get("sha256"), str)
+            and isinstance(value.get("text"), str))
+
+
 def _json_parse(ctx: Context, args: dict) -> dict:
     raw = args["text"]
     if isinstance(raw, str) and raw.startswith("step:"):
         raw, _ = _resolve_ref(raw, ctx.goal_inputs, ctx.step_outputs)
     if isinstance(raw, dict):
+        # HTTP status is legitimate evidence for health probes, but not proof
+        # that the response body is a complete data collection.
+        if _http_observation(raw):
+            if not 200 <= raw["status"] < 300 or raw["status"] == 206:
+                raise CapabilityError("http_status", "HTTP response is not a complete successful collection")
+            if raw.get("truncated"):
+                raise CapabilityError("incomplete_data", "HTTP response was truncated")
         if "text" in raw:
             raw = raw["text"]
         elif "content" in raw:
