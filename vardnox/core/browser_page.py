@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 import uuid
 
 from .capabilities import CapabilityError
@@ -62,6 +63,7 @@ def browse(ctx, args: dict) -> dict:
                               "Controlled browser is not configured for delegation")
     allowlist = {str(item).rstrip("/").lower() for item in getattr(ctx, "web_endpoints", ())}
     url = web_fetch._validate(args["url"], allowlist)
+    started = time.monotonic()
     from .web_reader import WebSession, ReaderUnavailable, ReaderRuntimeError
     session = WebSession({"query": "", "seed_url": url, "progress": {}}, config,
                          timeout=SESSION_TIMEOUT, url_validator=_validator(allowlist))
@@ -95,4 +97,5 @@ def browse(ctx, args: dict) -> dict:
         "truncated": bool(reply.get("truncated")), "bytes": len(data),
         "sha256": hashlib.sha256(data).hexdigest(), "fetched_at": now, "observed_at": now,
         "rendered": True, "links": reply.get("links", [])[:40],
+        "duration_ms": int((time.monotonic() - started) * 1000),
     }

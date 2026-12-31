@@ -148,7 +148,8 @@ def fetch(ctx, args: dict) -> dict:
         raise CapabilityError("network_not_allowed", "Read-only delegation network is not enabled")
     allowlist = {str(item).rstrip("/").lower() for item in getattr(ctx, "web_endpoints", ())}
     current = _validate(args["url"], allowlist)
-    deadline = time.monotonic() + TIMEOUT_SECONDS
+    started = time.monotonic()
+    deadline = started + TIMEOUT_SECONDS
     redirects = []
     for _ in range(MAX_REDIRECTS + 1):
         remaining = deadline - time.monotonic()
@@ -195,5 +196,5 @@ def fetch(ctx, args: dict) -> dict:
         "url": current, "source_ref": current, "status": status, "content_type": ctype,
         "title": title, "text": text, "truncated": truncated, "bytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(), "fetched_at": now, "observed_at": now,
-        "redirects": redirects,
+        "redirects": redirects, "duration_ms": int((time.monotonic() - started) * 1000),
     }
