@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from .governance import execution_timeout
+from .limits import Limits, load_limits, unit_lines
 
 SERVICE_NAME = "vardnox.service"
 MARKER = "# Managed by vardnox service install"
@@ -67,9 +68,11 @@ def _exec_start(home: Path) -> tuple[str, list[str]]:
     return " ".join(_quote(arg, dollars=True) for arg in argv), [f"PYTHONPATH={package_root}"]
 
 
-def render_unit(home: Path) -> str:
+def render_unit(home: Path, limits: Limits | None = None) -> str:
     if not home.is_absolute():
         raise ValueError("Service home must be an absolute path")
+    limits = limits or Limits()
+    unit_limits, service_limits = unit_lines(limits)
     exec_start, extra_env = _exec_start(home)
     # WorkingDirectory takes a literal path, not a quoted ExecStart argument.
     directory = str(home / "workspaces").replace("%", "%%")
@@ -84,12 +87,15 @@ def render_unit(home: Path) -> str:
         "Wants=network-online.target",
         "StartLimitIntervalSec=600",
         "StartLimitBurst=5",
+        *unit_limits,
         "",
         "[Service]",
         "Type=simple",
         f"WorkingDirectory={directory}",
         f"ExecStart={exec_start}",
         *environment,
+        *service_limits,
+        "OOMPolicy=continue",
         "Restart=on-failure",
         "RestartSec=30",
         "",
@@ -113,6 +119,7 @@ def _previous_state(verb: str, on: str, off: tuple[str, ...]) -> bool:
 
 def install(home: Path, config: dict) -> str:
     execution_timeout(config)  # Requires explicit execution opt-in and a valid timeout.
+    limits = load_limits(config)
     _systemctl_binary()  # Fail before writing anything when systemd is unavailable.
     path = unit_path()
     previous = path.read_bytes() if path.exists() else None
@@ -120,7 +127,7 @@ def install(home: Path, config: dict) -> str:
         raise ValueError(f"{path} exists and is not managed by vardnox")
     enabled = previous is not None and _previous_state("is-enabled", "enabled", ("disabled",))
     active = previous is not None and _previous_state("is-active", "active", ("inactive", "failed"))
-    unit = render_unit(home)
+    unit = render_unit(home, limits)
     path.parent.mkdir(parents=True, exist_ok=True)
     enabling = False
     try:

@@ -145,6 +145,30 @@ without an active login session, run `loginctl enable-linger $USER`. Logs are
 available with `journalctl --user -u vardnox.service`. Service management is
 systemd-only and not available on macOS.
 
+The unit also carries host resource limits from the optional `[limits]` table
+(defaults shown; missing keys use these values, out-of-range values or unknown
+keys fail `check` and `service install`):
+
+```toml
+[limits]
+memory_max_mb = 512          # MemoryMax=<N>M, 64..65536
+cpu_quota_percent = 100      # CPUQuota=<N>%, 10..6400
+tasks_max = 64               # TasksMax, 16..4096
+nofile = 1024                # LimitNOFILE, 64..1048576
+fsize_mb = 64                # LimitFSIZE, 1..65536
+log_interval_seconds = 10    # LogRateLimitIntervalSec, 1..3600
+log_burst = 200              # LogRateLimitBurst, 1..10000
+```
+
+The unit sets `OOMPolicy=continue` so a memory-capped child is killed without
+tearing down the worker; the task ends as `failed`/`process_exit` and the
+worker's normal failure restart applies. Limits apply to the worker and every
+child process (Codex, browser MCP, scripts) in its cgroup. Changing `[limits]`
+requires `vardnox service install` again (or restarting the unit) to re-render
+and reload it; `systemctl --user show vardnox.service -p MemoryMax,CPUQuotaPerSecUSec,TasksMax,LimitNOFILE,LimitFSIZE` shows the effective values. Per-task
+time, request, page, byte and item limits remain application-level settings
+(`timeout_seconds`, `[delegation]` limits, browser limits).
+
 ## Configure and check the harness
 
 `init` writes these defaults to new `config.toml` files; when Codex is found

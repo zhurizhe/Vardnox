@@ -2,7 +2,7 @@
 
 2026-12-30 · 基线 `8e8dbaf` + 本轮工作区改动。对应[产品需求](delegation-product.zh-CN.md)、[技术设计](delegation-design.zh-CN.md)、[开发计划](delegation-plan.zh-CN.md)、[验收用例](delegation-tests.zh-CN.md)。
 
-**结论摘要**　P0–P3 的离线实现与自动化验收已完成；2026-12-31 在 `vardnox-test` 隔离实例补做真实环境验收：真实 Slack 收件、回执、进展、终态、只读 `状态` 查询与真实 Kado 模型成功路径（I15 实联）通过，详见“真实环境验收”。真实免费模型切换、真实平台只读连接、主机级隔离与 X06 全链路仍未验证。未切换生产调度、未进行真实收费或发布。
+**结论摘要**　P0–P3 的离线实现与自动化验收已完成；2026-12-31 在 `vardnox-test` 隔离实例补做真实环境验收：真实 Slack 收件、回执、进展、终态、只读 `状态` 查询与真实 Kado 模型成功路径（I15 实联）通过，详见“真实环境验收”；主机资源限额（X05 部分：CPU、内存、进程、磁盘、日志、时间）已实现并在测试机实测，详见“主机资源限额验证”。真实免费模型切换、真实平台只读连接、按角色身份隔离（X04）与 X06 全链路仍未验证。未切换生产调度、未进行真实收费或发布。
 
 ## 环境与命令
 
@@ -50,9 +50,25 @@
 - **账本与状态**：2026-12-31 UTC 日 used=4（#3–#6 各 1 次），`failure_count=0`，`policy_days` 12-30 used=2 保留；SQLite `integrity_check` 为 `ok`；桥接 `connected`、worker `running`。
 - **结论**：安装版的真实 Slack 收件、回执、进展、终态与只读 `状态` 查询，以及真实 Kado 模型成功路径（I15 实联）已实测通过。仍未验证：真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、主机级隔离（X04/X05）、X06 全链路、F01–F11 业务样本与 D14 实际移交。
 
+## 主机资源限额验证（X05 部分，2026-12-31）
+
+- **实现**：新增可选 `[limits]` 配置（`memory_max_mb`、`cpu_quota_percent`、`tasks_max`、`nofile`、`fsize_mb`、`log_interval_seconds`、`log_burst`，默认值与范围见 README），由 `vardnox/core/limits.py` 校验并渲染进 systemd 用户单元：`MemoryMax=`、`CPUQuota=`、`TasksMax=`、`LimitNOFILE=`、`LimitFSIZE=`、`LogRateLimitIntervalSec=`、`LogRateLimitBurst=`，并固定 `OOMPolicy=continue`。`check`、`service install` 与 worker 启动/每轮配置复核都会拒绝非法值；`init` 默认配置包含该表。新增 3 项单元测试（`tests/test_service.py`），受影响 73 项测试通过（10 项跳过）。
+- **主机实测**：`vardnox-test` 隔离实例 `~/.local/state/vardnox-x05-20261231`，venv 安装当前工作区包，受控 harness 替身（只响应 `--version`/`exec --help` 与按任务名执行 CPU/内存/进程/磁盘/日志/时间动作），unit 经 `service install` 安装并 active。配置 `memory_max_mb=128`、`cpu_quota_percent=25`、`tasks_max=32`、`nofile=256`、`fsize_mb=4`、`log_interval_seconds=5`、`log_burst=20`；`systemctl --user show` 读回 `MemoryMax=134217728`、`CPUQuotaPerSecUSec=250ms`、`TasksMax=32`、`LimitNOFILE=256`、`LimitFSIZE=4194304`、`LogRateLimitBurst=20`、`OOMPolicy=continue`。
+- **逐项结果**（受控替身，非真实模型）：
+  - 基线 `OK` 任务 `succeeded` 0.1 秒。
+  - CPU：8 秒忙循环任务 `succeeded`（8.1 秒），cgroup `usage_usec` 增量 2.04 秒（约 0.25 核，与 25% 配额一致），`nr_throttled` 增加 81。
+  - 内存：替身分配约 128MB 触发 cgroup OOM，内核日志显示仅杀死替身进程（`anon-rss:128000kB`）；`OOMPolicy=continue` 下 worker 未被连带杀死，任务 `failed`/`process_exit`（`Codex terminated by signal 9.`），随后 worker 按既有失败退出与 systemd 30 秒重启策略恢复。
+  - 进程：替身 fork 到第 28 个子进程后被 pids controller 拒绝（`forks_ok=28`，加 worker/`_wait`/替身共 32 = `TasksMax`），任务 `failed`/`process_exit`。
+  - 磁盘：替身写 20MB 文件在 4,194,304 字节被拒（`Errno 27 File too large`），残留文件恰为 4MB，任务 `failed`/`process_exit`。
+  - 日志：替身经 `systemd-cat` 写 300 行，journal 实际收录 61 行（另一轮 118 行），其余被单位日志限速抑制（配置 20 条/5 秒；用户 journal 未出现 `Suppressed` 提示行）。
+  - 时间：`timeout_seconds=12`，替身睡 60 秒，任务 12.0 秒 `failed`/`timeout`，进程组被终止，无残留进程。
+  - 请求/页数/输出上限：属应用级限额（`max_requests`、`max_bytes`、`max_items`、浏览器 `max_pages`/`max_actions`、远端响应 1MB、回复截短），由既有离线用例覆盖，本次未在主机重测。
+  - 收尾：卸载 `vardnox.service` 并删除测试文件（`big.bin`、`proc-note.txt`、`disk-note.txt`），无残留进程或单元，其他验收服务未受影响。
+- **边界**：本项只覆盖 X05 的主机资源限额（受控替身、单 worker 单元）。X04 要求的按角色独立身份、子进程经限定接口提交结果、跨任务越权提交拒绝与缺隔离时拒绝启动仍未实现；入口与 worker 资源独立保留未在同一实例实测（测试机桥接为独立进程/单元）。
+
 ## 已知限制与后续
 
 - 发布辅助核验/观察账本保存在 `home/runtime/publish/ledger.json`（单 worker 串行写入），未新增 SQLite 表；如后续需要多进程或审计查询可迁移入结构版本 7。
 - `publish.reconcile@1` 的网络只读查询需显式配置 `[delegation] allow_network = true` 与 `publish_endpoints` 来源白名单；仅 GET、不跟随重定向、不带凭据。
-- 真实免费模型切换（M09/M11/M16）、真实 Slack 收件复验、真实平台只读连接、主机级资源/身份隔离（X04/X05）与 X06 完整串联仍为未验证项；不因离线通过而宣称已验收。
+- 真实免费模型切换（M09/M11/M16）、真实平台只读连接、按角色身份隔离（X04）、X05 的请求/页数/输出主机实测与 X06 完整串联仍为未验证项；不因离线通过或部分主机验证而宣称已验收。
 - 原计划 11 个业务样本（F01–F11）与实际移交 D14 未在本轮执行。

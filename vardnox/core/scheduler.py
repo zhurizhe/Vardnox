@@ -93,6 +93,8 @@ def _work_loop(home: Path, state: State, load_harness: HarnessLoader, *, once: b
     config = read_config(home)
     execution_timeout(config)
     load_policy(config)
+    from .limits import load_limits
+    load_limits(config)
     binding, browser_binding = config.get("harness"), config.get("browser")
     harness = None
     cursor = state.db.execute("SELECT coalesce(max(id),0) FROM policy_events").fetchone()[0]
@@ -101,6 +103,7 @@ def _work_loop(home: Path, state: State, load_harness: HarnessLoader, *, once: b
         current = read_config(home)
         execution_timeout(current)
         settings = load_policy(current)
+        load_limits(current)
         with state.write_transaction():
             now = time.time()
             state.policy.configure(settings, now)
@@ -133,6 +136,7 @@ def _work_loop(home: Path, state: State, load_harness: HarnessLoader, *, once: b
             # Recheck after preflight and a possible writer-lock wait.
             latest = read_config(home)
             timeout = bound_timeout(latest, binding, browser_binding)
+            load_limits(latest)
             state.policy.configure(load_policy(latest), now)
             if state.policy.reasons(now):
                 job = None

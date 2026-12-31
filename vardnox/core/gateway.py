@@ -182,10 +182,12 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
         return
     if args.command == "check":
         from ..slack import load_slack_config
+        from .limits import load_limits
         config = read_config(home)
         load_slack_config(config)
         load_policy(config)
         load_models_config(config)
+        load_limits(config)
         print(load_harness(config).check())
         return
     if args.command == "preview":
@@ -195,6 +197,8 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
         config = read_config(home)
         execution_timeout(config)
         load_policy(config)
+        from .limits import load_limits
+        load_limits(config)
         load_harness(config).check()
         current_timeout(home, config.get("harness"), config.get("browser"))
         path = service.install(home, config)

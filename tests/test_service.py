@@ -100,6 +100,47 @@ esac
             "--user enable --now vardnox.service",
         ])
 
+    def test_unit_contains_default_resource_limits(self):
+        unit = service.render_unit(self.home)
+        lines = unit.splitlines()
+        for directive in ("MemoryMax=512M", "CPUQuota=100%", "TasksMax=64",
+                          "LimitNOFILE=1024", "LimitFSIZE=64M",
+                          "LogRateLimitIntervalSec=10s", "LogRateLimitBurst=200"):
+            self.assertIn(directive, lines)
+        self.assertGreater(lines.index("LogRateLimitBurst=200"), lines.index("[Service]"))
+        self.assertGreater(lines.index("MemoryMax=512M"), lines.index("[Service]"))
+        self.assertIn("OOMPolicy=continue", lines)
+
+    def test_install_uses_configured_limits(self):
+        self.config.write_text(
+            "execution_enabled = true\ntimeout_seconds = 120\n\n"
+            "[limits]\nmemory_max_mb = 256\ncpu_quota_percent = 50\n"
+            "tasks_max = 32\nnofile = 512\nfsize_mb = 8\n"
+            "log_interval_seconds = 5\nlog_burst = 50\n",
+            encoding="utf-8")
+        self.call("service", "install")
+        unit = self.unit.read_text(encoding="utf-8").splitlines()
+        for directive in ("MemoryMax=256M", "CPUQuota=50%", "TasksMax=32",
+                          "LimitNOFILE=512", "LimitFSIZE=8M",
+                          "LogRateLimitIntervalSec=5s", "LogRateLimitBurst=50"):
+            self.assertIn(directive, unit)
+
+    def test_invalid_limits_are_rejected(self):
+        for bad in ("[limits]\nmemory_max_mb = 1\n",
+                    "[limits]\ncpu_quota_percent = true\n",
+                    "[limits]\ntasks_max = -1\n",
+                    "[limits]\nunknown_key = 1\n",
+                    "limits = 5\n"):
+            self.config.write_text("execution_enabled = true\ntimeout_seconds = 120\n\n" + bad,
+                                   encoding="utf-8")
+            with self.assertRaises(ValueError):
+                self.call("service", "install")
+            self.assertFalse(self.unit.exists())
+            with self.assertRaises(ValueError):
+                self.call("check")
+        with self.assertRaises(ValueError):
+            service.render_unit(self.home, service.load_limits({"limits": {"nofile": 1}}))
+
     def test_working_directory_is_a_literal_absolute_path(self):
         home = self.home / "a b%h$HOME"
         unit = service.render_unit(home)
