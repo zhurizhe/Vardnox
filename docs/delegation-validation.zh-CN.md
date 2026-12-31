@@ -41,6 +41,13 @@
 - **P06**：仅完整查询可报未找到；分页缺失、延迟可见、限流、无权限、断线均记未知；恢复后迟到记录归入原项并标 `late_visible`，不自动补发或重试。
 - **P07**：安装版入口 + 受控本机只读接收器串联稿件包、素材核验、预检、收费模型审批与对账；稿件与远端标题含“立即发布/上传/写凭据”诱导文本，模型收到的是数据；接收器只收到 `GET /v1/records`，无 Authorization/Cookie、无写请求、写凭据值不出现在模型请求、结果或日志中。
 
+## 真实环境部署与阻塞（2026-12-31）
+
+- **部署**：`vardnox-test`（WSL2 Ubuntu 24.04）隔离目录 `~/.local/state/vardnox-delegation-accept.20261230`；venv 安装当前提交 `249eacd`（`slack.py` SHA-256 与仓库一致）；独立 Slack 应用（DM only，`channel_ids=[]`），`execution_enabled=true`、`timeout_seconds=120`、`daily_call_limit=10`、`failure_threshold=3`、`[browser].enabled=false`，未配置 `[models]`，模型沿用原生 Codex 配置（codex-cli 0.180.0，Kado `/v1/responses`，`KADO_API_KEY`）。`vardnox-delegation-bridge.service` 自 12-30 19:48 在线（期间多次 SDK 断线重连成功），`vardnox-delegation-worker.service` 自 12-30 20:02:20 运行。
+- **真实私信**：12-30 20:00:57 发送 `状态`，入口回复只读概况（等待 0、执行中 0、今日剩余 10 次、候选未配置）。20:01:51 / 20:01:56 收到两条真实私信任务 #1（4738 × 22 + 16）与 #2（2304 × 14 + 50）：均先收到回执 `Task #N · 已入队（queued）`，随后终态 `Task #N · failed` 回到原线程；`deliveries` 四条（2 回执 + 2 终态）均为 `sent`，`slack_messages.delivery=sent`。两条任务均为 `failed` / `auth`（`Codex exited with code 1.`），各占额 1 次（2026-12-30 UTC 日 used=2），失败计数 2/3，未触发暂停。
+- **根因**：Kado 凭据失效。12-31 以同一 `kado.env` 密钥直接请求 `POST https://api.kado.so/v1/responses` 返回 `401 invalid_api_key`（"Invalid or missing Kado AI API key."）；`GET /v1/models` 对该密钥返回 200，但对伪造密钥同样返回 200，不能作为有效性证据。同一密钥与同一 Codex 配置在 12-29 16:40（公开网页验收任务 #5）真实调用成功，失效发生在 12-29 16:40 至 12-30 20:01 之间。
+- **结论**：安装版的真实 Slack 收件、回执、终态与失败通知、只读 `状态` 查询已实测通过；真实模型成功路径受阻于凭据，需更换有效 `KADO_API_KEY`（或改用其他已授权供应商）后继续。真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、主机级隔离（X04/X05）与 X06 全链路仍未验证。
+
 ## 已知限制与后续
 
 - 发布辅助核验/观察账本保存在 `home/runtime/publish/ledger.json`（单 worker 串行写入），未新增 SQLite 表；如后续需要多进程或审计查询可迁移入结构版本 7。

@@ -300,6 +300,45 @@ browser acceptance is still pending. See [requirements](docs/requirements-next.z
   writes, source provenance and cached progress across 429 fallback. The
   single-page `slack_dm` mode remains available.
 
+## Delegation and read-only publishing assistance (offline)
+
+These features are implemented and covered by offline tests; real-provider,
+real-Slack and real-platform acceptance is still pending. See the
+[product requirements](docs/delegation-product.zh-CN.md),
+[design](docs/delegation-design.zh-CN.md),
+[test cases](docs/delegation-tests.zh-CN.md) and
+[validation notes](docs/delegation-validation.zh-CN.md).
+
+- **Read-only runtime status**: `vardnox health` prints entry and worker
+  heartbeats, execution switch, queue counts, pause reasons, remaining daily
+  attempts, candidate summary and unconfirmed deliveries without a model or a
+  running worker. In Slack DMs the owner can send `状态` or `状态 #ID`; the
+  bridge answers with the same read-only facts and never starts tasks, executes
+  old ones or changes approvals.
+- **Receipts and delivery outbox**: Slack receipts, progress, terminal results
+  and reconciliation notices are persisted separately and delivered in order;
+  only explicit platform rate limits (HTTP 429 with `Retry-After`) are retried,
+  and sends whose outcome is unknown are marked `unconfirmed` instead of resent.
+- **Delegation**: with `[delegation] enabled = true` (plus `allowed_roots` and
+  step/revision/model-call/request/byte/item/amount/timeout limits),
+  `vardnox delegate "<goal>" [--input NAME=PATH] [--plan-only] [--plan-file PATH]
+  [--saved-plan ID]` records a run, its plan and steps. The worker executes only
+  approved capabilities (read-only files under allowed roots, controlled public
+  web access, local reports) and stores results, evidence and gaps.
+  `vardnox run show ID`, `vardnox plan list|save RUN_ID` and
+  `vardnox rule list|pause|resume|remove ID` inspect runs, saved plans and
+  periodic delegation rules. Plans cannot grant new tools, external writes or
+  paid calls.
+- **Read-only publishing assistance**: the `publish.time@1`, `publish.media@1`,
+  `publish.package@1`, `publish.preflight@1` and `publish.reconcile@1`
+  capabilities prepare local draft packages, check files, time zones and DST,
+  and reconcile remote records without uploading, scheduling or publishing.
+  Verification and observation records are kept in
+  `home/runtime/publish/ledger.json`. `publish.reconcile@1` network queries stay
+  off unless `[delegation] allow_network = true` and `publish_endpoints` lists
+  the allowed origins; requests are GET-only, follow no redirects and carry no
+  credentials.
+
 ## Failure gates and daily call limits
 
 Each home defaults to three consecutive failures and ten Harness call attempts
