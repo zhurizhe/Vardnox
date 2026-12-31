@@ -416,7 +416,7 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
             adjustments = [dict(r) for r in state.db.execute(
                 "SELECT * FROM run_adjustments WHERE run_id=? ORDER BY id", (args.id,))]
             requests = [dict(r) for r in state.db.execute(
-                "SELECT request_id,candidate_alias,model,phase,status,error_code,reserved_amount,settled_amount FROM transport_requests WHERE run_id=? ORDER BY id",
+                "SELECT request_id,candidate_alias,model,phase,status,error_code,reserved_amount,settled_amount,provider_receipt FROM transport_requests WHERE run_id=? ORDER BY id",
                 (args.id,))]
             result = json.loads(run["result"]) if run["result"] else None
             print(json.dumps({

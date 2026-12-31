@@ -277,7 +277,7 @@ def settle_success(state, request_id: str, *, usage_amount: int | None = None,
 
 def settle_failure(state, request_id: str, code: str, *, billed_unknown: bool = False,
                    retry_after: int | None = None, trusted_switch: bool = False,
-                   now: float | None = None) -> dict:
+                   provider_receipt: str | None = None, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     db = state.db
     with state.write_transaction():
@@ -291,11 +291,11 @@ def settle_failure(state, request_id: str, code: str, *, billed_unknown: bool = 
         pool_key = row["pool_key"] or _resolve_pool_key(state, row)
         if billed_unknown:
             db.execute("""UPDATE transport_requests SET phase='unknown',status='unknown',
-                error_code=?,updated=? WHERE request_id=?""", (code, now, request_id))
+                error_code=?,provider_receipt=?,updated=? WHERE request_id=?""", (code, provider_receipt, now, request_id))
             return dict(db.execute("SELECT * FROM transport_requests WHERE request_id=?",
                                    (request_id,)).fetchone())
         db.execute("""UPDATE transport_requests SET phase='failed',status='failed',
-            error_code=?,settled_amount=0,updated=? WHERE request_id=?""", (code, now, request_id))
+            error_code=?,settled_amount=0,provider_receipt=?,updated=? WHERE request_id=?""", (code, provider_receipt, now, request_id))
         db.execute("""UPDATE quota_pools SET reserved_requests=max(0,reserved_requests-1),
             reserved_amount=max(0,reserved_amount-?),used_requests=used_requests+1,
             updated=? WHERE pool_key=?""", (reserved, now, pool_key))

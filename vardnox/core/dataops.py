@@ -281,3 +281,65 @@ def state_models(ctx, args: dict) -> dict:
     return {"observed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "legacy": catalog.legacy, "candidates": candidates, "cooldowns": cooldowns,
             "last_attempts": last_attempts}
+
+
+def rules_reconcile(ctx, args: dict) -> dict:
+    """Evidence matching is not a determination of legality or permission."""
+    from datetime import date
+    ref = args["evidence"]
+    if not isinstance(ref, str) or not ref.startswith("ref:"):
+        raise CapabilityError("invalid_input", "Rule evidence must be a separate original goal input")
+    evidence = _resolve_list(ctx, ref, "evidence")
+    claims = _resolve_list(ctx, args["items"])
+    source_index = {}
+    for entry in evidence:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
+            raise CapabilityError("invalid_input", "Evidence needs a stable id")
+        if entry["id"] in source_index:
+            raise CapabilityError("invalid_input", "Duplicate rule evidence id")
+        source_index[entry["id"]] = entry
+    seen = set()
+    results = []
+    for claim in claims:
+        if not isinstance(claim, dict) or not isinstance(claim.get("id"), str) or not claim["id"]:
+            raise CapabilityError("invalid_input", "Claim needs a stable id")
+        key = claim["id"]
+        if key in seen:
+            raise CapabilityError("invalid_input", "Duplicate rule claim id")
+        seen.add(key)
+        ev = source_index.get(key, {})
+        body, source, day, authority = (ev.get(k) for k in ("text","source","date","authority"))
+        scope, quote, condition, decision = (claim.get(k) for k in ("scope","quote","condition","decision"))
+        try:
+            u = urlsplit(source if isinstance(source, str) else "")
+            valid_source = u.scheme in ("http","https") and bool(u.hostname) and not u.username and not u.password
+            valid_date = isinstance(day, str) and date.fromisoformat(day).isoformat() == day
+        except (ValueError, TypeError):
+            valid_source = valid_date = False
+        def excerpt(v):
+            return isinstance(v, str) and bool(v.strip()) and isinstance(body, str) and v in body
+        valid_decision = isinstance(decision, str) and decision in ("conditional", "allowed", "prohibited")
+        matched = (
+            authority == "official" and valid_source and valid_date and valid_decision
+            and excerpt(scope) and excerpt(quote)
+            and (excerpt(condition) if decision == "conditional" or condition is not None else True)
+        )
+        results.append({"id":key, "source":source, "date":day, "authority":authority,
+                        "decision":decision if valid_decision else "unknown",
+                        "scope":scope, "quote":quote, "condition":condition,
+                        "status":"evidence_matched" if matched else "unverified"})
+    conflicts = []
+    for i, a in enumerate(results):
+        if a["status"] != "evidence_matched":
+            continue
+        for b in results[i+1:]:
+            if b["status"] != "evidence_matched":
+                continue
+            if " ".join(a["scope"].casefold().split()) != " ".join(b["scope"].casefold().split()):
+                continue
+            decisions = {a["decision"], b["decision"]}
+            if "prohibited" in decisions and decisions & {"allowed", "conditional"}:
+                conflicts.append({"ids":[a["id"],b["id"]],"scope":a["scope"]})
+    return {"items":results,"count":len(results),"possible_conflicts":conflicts,
+            "missing_claims":[key for key in source_index if key not in seen],
+            "review_required":True,"publication_authorized":False}

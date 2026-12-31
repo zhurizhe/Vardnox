@@ -81,9 +81,14 @@ CATALOG: dict[str, Capability] = {
     ),
     "data.dedupe@1": Capability(
         "data.dedupe@1", "compute", ("personal", "public"), 10, "free", True,
-        {"items": _types(list), "key_fields": _types(list)},
+        {"items": _types(list), "key_fields": _types(list), "alias_evidence": _types(list)},
         ("items",),
-        "Canonicalize URLs and deduplicate items while retaining all sources.",
+        "Canonicalize URLs; merge distinct paths only with alias_evidence (list of successful web.fetch step refs proving permanent same-origin redirects). Retain sources.",
+    ),
+    "rules.reconcile@1": Capability(
+        "rules.reconcile@1", "compute", ("personal", "public"), 10, "free", True,
+        {"evidence": _types(str), "items": _types(list)}, ("evidence", "items"),
+        "Compare model rule claims to original evidence supplied as ref:name; report exact quote matches, scope, gaps and possible conflicts, never grant publication permission.",
     ),
     "json.parse@1": Capability(
         "json.parse@1", "compute", ("personal", "public"), 10, "free", True,
@@ -285,6 +290,7 @@ class Context:
         self.used_bytes = 0
         self.run_dir = home / "runtime/delegation" / str(run_id)
         self.step_outputs: dict = {}
+        self.step_capabilities: dict = {}
 
     def resolve_path(self, raw: str) -> Path:
         if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
@@ -688,6 +694,64 @@ def _canonical_url(raw: str) -> str:
                        urlencode(query), ""))
 
 
+def _alias_url(raw):
+    if not isinstance(raw, str):
+        return None
+    try:
+        p = urlsplit(raw)
+        if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+            return None
+        origin = (p.scheme, p.hostname, p.port or (443 if p.scheme == "https" else 80))
+        if re.search(r"(?i)(?:^|[/_-])(login|signin|auth|oauth|sso|logout)(?:$|[/_-])", p.path):
+            return None
+        return _canonical_url(raw), origin
+    except ValueError:
+        return None
+
+
+def _observed_aliases(ctx, refs):
+    if not isinstance(refs, list):
+        raise CapabilityError("invalid_input", "alias_evidence must be a list of web.fetch step refs")
+    proofs = []
+    for ref in refs:
+        if not isinstance(ref, str) or not ref.startswith("step:"):
+            raise CapabilityError("invalid_input", "Alias evidence must reference web.fetch steps")
+        sid = ref[5:]
+        obs = ctx.step_outputs.get(sid)
+        if ctx.step_capabilities.get(sid) != "web.fetch@1" or not _http_observation(obs):
+            continue
+        if not 200 <= obs["status"] < 300 or obs["status"] == 206 or obs.get("truncated") or obs.get("login_wall"):
+            continue
+        chain = obs.get("redirects")
+        if not isinstance(chain, list) or not chain:
+            continue
+        final = _alias_url(obs["url"])
+        paths = []
+        for hop in chain:
+            if not isinstance(hop, dict) or hop.get("status") not in (301, 308):
+                break
+            src, dst = _alias_url(hop.get("from")), _alias_url(hop.get("to"))
+            if not src or not dst or src[1] != dst[1] or (paths and paths[-1] != src[0]):
+                break
+            if not paths:
+                paths.append(src[0])
+            if dst[0] in paths:
+                break
+            paths.append(dst[0])
+        else:
+            if final and paths[-1] == final[0]:
+                for src in paths[:-1]:
+                    proofs.append({"step_id":sid,"source_ref":ref,"from":src,"to":final[0],"sha256":obs["sha256"]})
+    destinations = {}
+    for proof in proofs:
+        destinations.setdefault(proof["from"], set()).add(proof["to"])
+    # Conservative: contradictory observations or overlapping unresolved chains
+    # are kept separate rather than inferred to be the same channel.
+    accepted = [p for p in proofs if len(destinations[p["from"]]) == 1
+                and p["to"] not in destinations]
+    return {p["from"]:p["to"] for p in accepted}, accepted
+
+
 def _data_dedupe(ctx: Context, args: dict) -> dict:
     items = args["items"]
     if isinstance(items, str) and items.startswith("step:"):
@@ -700,18 +764,22 @@ def _data_dedupe(ctx: Context, args: dict) -> dict:
     if key_fields is not None and (not isinstance(key_fields, list) or not key_fields
                                    or any(not isinstance(f, str) or not f for f in key_fields)):
         raise CapabilityError("invalid_input", "key_fields must be a nonempty list of field names")
+    aliases, proofs = _observed_aliases(ctx, args.get("alias_evidence", []))
     seen = {}
     order = []
-    for item in items:
+    for index, item in enumerate(items):
         if not isinstance(item, dict):
             raise CapabilityError("invalid_input", "dedupe items must be objects")
         url = item.get("url")
+        identity = _alias_url(url)
         if key_fields:
-            key = "fields:" + json.dumps({f: item.get(f) for f in key_fields},
-                                         sort_keys=True, ensure_ascii=False)
+            if any(f not in item or item[f] is None or item[f] == "" for f in key_fields):
+                key = ("unidentified", index)
+            else:
+                key = "fields:" + json.dumps({f: item[f] for f in key_fields},
+                                             sort_keys=True, ensure_ascii=False)
         else:
-            key = _canonical_url(url) if isinstance(url, str) and url.strip() else json.dumps(
-                {k: item.get(k) for k in ("title", "date", "label")}, sort_keys=True, ensure_ascii=False)
+            key = aliases.get(identity[0], identity[0]) if identity else ("unidentified", index)
         if key in seen:
             existing = seen[key]
             sources = existing.setdefault("sources", [])
@@ -739,13 +807,13 @@ def _data_dedupe(ctx: Context, args: dict) -> dict:
             if item.get("date") is not None:
                 copy["dates"] = [item["date"]]
         else:
-            copy["canonical_url"] = key if key.startswith("http") else None
+            copy["canonical_url"] = key if isinstance(key, str) and key.startswith("http") else None
             copy["sources"] = [item["source"]] if item.get("source") else []
             copy["original_urls"] = [url] if isinstance(url, str) else []
         seen[key] = copy
         order.append(key)
     output = [seen[k] for k in order]
-    return {"items": output, "count": len(output), "original_count": len(items)}
+    return {"items": output, "count": len(output), "original_count": len(items), "alias_evidence": proofs if not key_fields else []}
 
 
 def _http_observation(value: dict) -> bool:
@@ -862,7 +930,7 @@ for _cap_id, _fn in {
     "list.merge@1": "list_merge", "list.filter@1": "list_filter", "list.sort@1": "list_sort",
     "list.limit@1": "list_limit", "number.threshold@1": "number_threshold",
     "content.check@1": "content_check", "links.screen@1": "links_screen",
-    "state.models@1": "state_models",
+    "state.models@1": "state_models", "rules.reconcile@1": "rules_reconcile",
 }.items():
     HANDLERS[_cap_id] = _dataops_handler(_fn)
 _register_publish()

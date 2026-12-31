@@ -29,8 +29,8 @@ class Handler(BaseHTTPRequestHandler):
                        json.dumps({"items": [{"id": "a"}, {"id": "b"}]}).encode("utf-8"))
         elif self.path == "/binary":
             self._send(200, "application/octet-stream", b"\x00\x01\x02")
-        elif self.path == "/redirect-ok":
-            self.send_response(302)
+        elif self.path in ("/redirect-ok", "/alias"):
+            self.send_response(301 if self.path == "/alias" else 302)
             self.send_header("Location", "/page.html")
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -145,6 +145,22 @@ class WebFetchTests(unittest.TestCase):
         with self.assertRaises(CapabilityError) as caught:
             self.run_fetch(self.base + "/redirect-bad")
         self.assertEqual(caught.exception.code, "redirect_blocked")
+
+    def test_f09_real_permanent_redirect_and_step_provenance(self):
+        ctx = self.ctx()
+        observed = capabilities.execute_step(ctx, {"id":"f","cap":"web.fetch@1",
+                                                    "url":self.base+"/alias"})
+        ctx.step_outputs["f"] = observed
+        step = {"id":"d","cap":"data.dedupe@1",
+                "items":[{"url":self.base+"/alias"},{"url":self.base+"/page.html"}],
+                "alias_evidence":["step:f"]}
+        ctx.step_capabilities["f"] = "json.parse@1"
+        self.assertEqual(capabilities.execute_step(ctx, step)["count"],2)
+        ctx.step_capabilities["f"] = "web.fetch@1"
+        actual = capabilities.execute_step(ctx, step)
+        self.assertEqual(actual["count"],1)
+        self.assertEqual(actual["alias_evidence"][0]["sha256"],observed["sha256"])
+        self.assertEqual(actual["items"][0]["canonical_url"],self.base+"/page.html")
 
     def test_binary_and_size_limits(self):
         with self.assertRaises(CapabilityError) as caught:

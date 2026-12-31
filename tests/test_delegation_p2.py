@@ -470,6 +470,11 @@ class RoutingAndQuotaTests(P2Base):
         self.assertEqual(self.task_status(result["task_id"])["status"], "succeeded")
         self.assertEqual([r["body"]["model"] for r in self.server.requests],
                          ["mA", "mB", "mC"])
+        receipts = [json.loads(r[0]) for r in self.state.db.execute(
+            "SELECT provider_receipt FROM transport_requests ORDER BY id")]
+        self.assertEqual([r["http_status"] for r in receipts], [429, 429, 200])
+        self.assertTrue(all(r["billing_evidence"] == "unverified" for r in receipts))
+        self.assertTrue(all(r["origin"] == "gateway_or_loopback" for r in receipts))
         pools = {r["pool_key"]: dict(r) for r in self.state.db.execute(
             "SELECT * FROM quota_pools").fetchall()}
         self.assertEqual(pools["pa"]["used_requests"], 1)
@@ -665,10 +670,38 @@ class RoutingAndQuotaTests(P2Base):
                          (0, 60, 1))
         self.assertEqual(self.server.requests, [])
 
-    def test_m16_real_free_switch_not_testable_here_but_logic_covers_faults(self):
-        # The offline switch logic is covered by M09; real free endpoints are
-        # intentionally not called by this suite (no authorized free service).
-        self.assertTrue(True)
+    def test_m16_controlled_receipts_distinguish_local_rejection_and_billing(self):
+        self.configure([{"alias":"A","provider":"p","model":"m","credential":"KEY_A",
+                         "permission":"auto","pricing":"free"}])
+        self.server.push(("status",429,{"Content-Type":"application/json","Retry-After":"30",
+                                       "X-Request-ID":"synthetic-secret-not-logged"},
+                          {"error":"rate_limit_exceeded"}))
+        with self.assertRaises(transport.TransportError) as caught:
+            self.tcall("A")
+        self.assertEqual(caught.exception.http_status,429)
+        row=self.state.db.execute("SELECT provider_receipt FROM transport_requests").fetchone()
+        receipt=json.loads(row[0])
+        self.assertEqual(receipt["http_status"],429)
+        self.assertEqual(len(receipt["request_id_sha256"]),64)
+        self.assertNotIn("synthetic-secret-not-logged",row[0])
+        self.assertEqual(receipt["billing_evidence"],"unverified")
+        with self.assertRaises(transport.TransportError) as caught:
+            self.tcall("A")
+        self.assertEqual(caught.exception.code,"cooling_down")
+        self.assertIsNone(caught.exception.request_id)
+        self.assertEqual(len(self.server.requests),1)
+        self.assertEqual(self.state.db.execute("SELECT count(*) FROM transport_requests").fetchone()[0],1)
+        self.clock.return_value += 30
+        self.server.push(completed("ok") | {"usage":{"total_tokens":7,"cost":0.25,
+                                                      "secret":"must-not-be-stored"}})
+        self.assertEqual(self.tcall("A")["text"],"ok")
+        row=self.state.db.execute("SELECT provider_receipt,settled_amount FROM transport_requests ORDER BY id DESC").fetchone()
+        receipt=json.loads(row[0])
+        self.assertEqual(receipt["reported_tokens"],{"total_tokens":7})
+        self.assertEqual(receipt["reported_cost_unverified_units"],0.25)
+        self.assertEqual(receipt["billing_evidence"],"unverified")
+        self.assertEqual(row[1],0)  # local free-route accounting is not provider settlement
+        self.assertNotIn("must-not-be-stored",row[0])
 
 
 if __name__ == "__main__":

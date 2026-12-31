@@ -7,7 +7,10 @@ never treated as answers and never enter conversation history.
 """
 
 from email.utils import parsedate_to_datetime
+import hashlib
 import http.client
+import ipaddress
+import math
 import json
 import os
 import time
@@ -446,6 +449,34 @@ def _usage_amount(usage) -> int | None:
     return None
 
 
+def _receipt(provider, status, headers, *, usage=None):
+    """Persist only bounded transport observations, never a billing assertion."""
+    host = urlsplit(provider.base_url).hostname or ""
+    try:
+        local = not ipaddress.ip_address(host).is_global
+    except ValueError:
+        local = host.lower() == "localhost" or host.lower().endswith(".localhost")
+    receipt = {"schema":1, "http_status":status,
+               "origin":"gateway_or_loopback" if local else "configured_endpoint",
+               "billing_evidence":"unverified"}
+    # Untrusted headers may contain secrets; preserve only a digest for correlation.
+    for key in ("x-request-id", "request-id"):
+        value = headers.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 512:
+            receipt["request_id_sha256"] = hashlib.sha256(value.encode("utf-8")).hexdigest()
+            break
+    if isinstance(usage, dict):
+        counts = {k:usage[k] for k in ("input_tokens","output_tokens","total_tokens",
+                                      "prompt_tokens","completion_tokens")
+                  if type(usage.get(k)) is int and 0 <= usage[k] <= 10**12}
+        if counts:
+            receipt["reported_tokens"] = counts
+        cost = usage.get("cost")
+        if type(cost) in (int, float) and 0 <= cost <= 10**12 and math.isfinite(cost):
+            receipt["reported_cost_unverified_units"] = cost
+    return json.dumps(receipt, sort_keys=True, separators=(",",":"))
+
+
 def call_model(state, config: dict, candidate, prompt: str, *, timeout: float = 60,
                data_class: str = "personal", stream: bool = False,
                run_id=None, task_id=None, step_id=None, plan_revision=None,
@@ -495,6 +526,7 @@ def call_model(state, config: dict, candidate, prompt: str, *, timeout: float = 
         raise TransportError("network", "Transport connection failed", billed_unknown=True,
                              request_id=request_id) from None
     content_type = headers.get("content-type", "")
+    receipt = _receipt(provider, status, headers)
     if status != 200:
         now2 = time.time()
         error_code = None
@@ -512,20 +544,20 @@ def call_model(state, config: dict, candidate, prompt: str, *, timeout: float = 
         retry_after = _retry_after_seconds(headers, now2)
         if status == 429 and trusted_endpoint:
             quota.settle_failure(state, request_id, "rate_limit", trusted_switch=True,
-                                 retry_after=retry_after, now=now2)
+                                 retry_after=retry_after, provider_receipt=receipt, now=now2)
             raise TransportError("rate_limit", "Provider rate limit", retry_after=retry_after,
                                  trusted_switch=True, http_status=status, request_id=request_id)
         if status in (402, 403) and trusted_endpoint and (
                 error_code in ("insufficient_quota", "quota_exceeded", "quota")):
             quota.settle_failure(state, request_id, "quota", trusted_switch=True,
                                  retry_after=retry_after if "retry-after" in headers else None,
-                                 now=now2)
+                                 provider_receipt=receipt, now=now2)
             raise TransportError("quota", "Provider quota exhausted",
                                  retry_after=retry_after if "retry-after" in headers else None,
                                  trusted_switch=True, http_status=status, request_id=request_id)
         code = ("auth" if status == 401 else
                 "server_error" if 500 <= status < 600 else "http_error")
-        quota.settle_failure(state, request_id, code, billed_unknown=False, now=now2)
+        quota.settle_failure(state, request_id, code, billed_unknown=False, provider_receipt=receipt, now=now2)
         raise TransportError(code, "Provider rejected the request", http_status=status,
                              request_id=request_id)
     try:
@@ -550,13 +582,14 @@ def call_model(state, config: dict, candidate, prompt: str, *, timeout: float = 
                       else _extract_chat_payload(payload))
     except TransportError as exc:
         quota.settle_failure(state, request_id, exc.code, billed_unknown=exc.billed_unknown,
-                             now=time.time())
+                             provider_receipt=receipt, now=time.time())
         exc.request_id = request_id
         raise
     usage = parsed.get("usage")
     settled = 0 if getattr(candidate, "pricing", "unknown") == "free" else _usage_amount(usage)
     quota.settle_success(state, request_id, usage_amount=settled,
-                         response_id=parsed.get("response_id"), now=time.time())
+                         response_id=parsed.get("response_id"), provider_receipt=_receipt(provider,status,headers,usage=usage),
+                         now=time.time())
     return {
         "text": parsed["text"], "response_id": parsed.get("response_id"),
         "request_id": request_id, "candidate": candidate.alias, "model": candidate.model,

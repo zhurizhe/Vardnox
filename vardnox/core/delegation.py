@@ -1587,6 +1587,7 @@ def execute_run(home: Path, state, job, timeout: int, *, config: dict,
             if previous_row["status"] == "succeeded" and previous_row["result"]:
                 try:
                     ctx.step_outputs[sid] = json.loads(previous_row["result"])
+                    ctx.step_capabilities[sid] = previous_row["cap"]
                 except ValueError:
                     pass
         try:
@@ -1596,7 +1597,7 @@ def execute_run(home: Path, state, job, timeout: int, *, config: dict,
                                                        "state.models@1"):
                 output, used_bytes = isolation.run_step(
                     iso, run_id=run_id, step=step_def, goal_inputs=goal_inputs,
-                    step_outputs=ctx.step_outputs,
+                    step_outputs=ctx.step_outputs, step_capabilities=ctx.step_capabilities,
                     allowed_roots=[Path(p) for p in dcfg.allowed_roots],
                     max_bytes=remaining_bytes, allow_network=dcfg.allow_network,
                     publish_endpoints=dcfg.publish_endpoints,
