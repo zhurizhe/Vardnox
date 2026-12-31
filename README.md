@@ -421,6 +421,18 @@ real-provider acceptance passed in the isolated Linux acceptance instance on
     links, and runs the browser process under its configured isolated role.
     It is executed by the trusted worker (like `model.analyze@1`) rather than
     the `[isolation]` step launcher.
+- **Deterministic data and check capabilities**: `list.merge@1` (concatenate
+  lists), `list.filter@1` (field conditions equals/not_equals/exists/
+  not_exists/in/not_in/contains), `list.sort@1` and `list.limit@1`,
+  `number.threshold@1` (batch le/lt/ge/gt/eq/ne comparison; missing or
+  non-numeric values stay unknown; optional `baseline_field` diff),
+  `content.check@1` (must_contain / must_not_contain), `links.screen@1`
+  (external and write-like keyword screening for review) and
+  `state.models@1` (read-only snapshot of configured model candidates,
+  cooldowns and last attempts, executed by the trusted worker). `web.fetch@1`
+  also returns extracted `links`, a `login_wall` hint and `duration_ms`;
+  `data.dedupe@1` accepts `key_fields` to merge by chosen fields (e.g. title)
+  and marks differing dates with `date_uncertain`/`dates`.
 
 ## Failure gates and daily call limits
 

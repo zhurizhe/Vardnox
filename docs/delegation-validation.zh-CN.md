@@ -96,5 +96,5 @@
 
 - 发布辅助核验/观察账本保存在 `home/runtime/publish/ledger.json`（单 worker 串行写入），未新增 SQLite 表；如后续需要多进程或审计查询可迁移入结构版本 7。
 - `publish.reconcile@1` 的网络只读查询需显式配置 `[delegation] allow_network = true` 与 `publish_endpoints` 来源白名单；仅 GET、不跟随重定向、不带凭据。
-- 真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、X06 完整串联、D14 实际移交仍为未验证项；F01–F11 已用本地受控样本与替身模型经委派引擎执行（7 项部分通过、4 项受阻），结果与缺口见[业务样本验证记录](business-samples-validation.zh-CN.md)，真实数据源与真实模型判断未验证；X04/X05 为受控替身主机验证，模型传输仍在 worker 进程内；`web.fetch@1` 为静态 HTTP GET、`web.browse@1` 为浏览器单页渲染（无交互）；不因离线通过或部分主机验证而宣称已验收。
+- 真实免费模型切换（M09/M11/M16）、真实平台只读连接（P07）、X06 完整串联、D14 实际移交仍为未验证项；F01–F11 已用本地受控样本与替身模型经委派引擎执行（F02/F07 受控通过，其余 9 项部分通过，无受阻项；缺口与新增能力见[业务样本验证记录](business-samples-validation.zh-CN.md)），真实数据源与真实模型判断未验证；X04/X05 为受控替身主机验证，模型传输仍在 worker 进程内；`web.fetch@1` 为静态 HTTP GET、`web.browse@1` 为浏览器单页渲染（无交互）；不因离线通过或部分主机验证而宣称已验收。
 - 原计划 11 个业务样本（F01–F11）与实际移交 D14 未在本轮执行。

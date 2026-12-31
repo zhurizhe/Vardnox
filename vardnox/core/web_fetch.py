@@ -29,6 +29,8 @@ _STRIP_BLOCKS = re.compile(r"(?is)<(script|style|noscript|template)\b[^>]*>.*?</
 _TITLE = re.compile(r"(?is)<title\b[^>]*>(.*?)</title\s*>")
 _TAGS = re.compile(r"(?s)<[^>]+>")
 _SPACE = re.compile(r"[ \t\r\f\v]+")
+_LINK = re.compile(r"""(?is)<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>(.*?)</a\s*>""")
+MAX_LINKS = 100
 
 
 def _is_public_ip(ip: str) -> bool:
@@ -143,6 +145,28 @@ def _html_text(markup: str):
     return title, "\n".join(lines)
 
 
+def _extract_links(markup: str, base: str):
+    links = []
+    seen = set()
+    for match in _LINK.finditer(markup):
+        href = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "data:")):
+            continue
+        url = urljoin(base, href)
+        if urlsplit(url).scheme not in ("http", "https"):
+            continue
+        label = html.unescape(_TAGS.sub("", match.group(4))).strip()
+        label = _SPACE.sub(" ", label)[:120]
+        key = (url, label)
+        if key in seen:
+            continue
+        seen.add(key)
+        links.append({"url": url, "text": label})
+        if len(links) >= MAX_LINKS:
+            break
+    return links
+
+
 def fetch(ctx, args: dict) -> dict:
     if not getattr(ctx, "allow_network", False):
         raise CapabilityError("network_not_allowed", "Read-only delegation network is not enabled")
@@ -187,8 +211,17 @@ def fetch(ctx, args: dict) -> dict:
             charset = part.split("=", 1)[1].strip().strip('"').strip("'")
     body = _decode(raw, charset)
     title = None
+    links = []
+    login_wall = False
     if ctype in ("text/html", "application/xhtml+xml"):
-        title, body = _html_text(body)
+        raw_html = body
+        links = _extract_links(raw_html, current)
+        title, body = _html_text(raw_html)
+        try:
+            from .browser_reader import _is_login_wall
+            login_wall = _is_login_wall(title or "", body)
+        except Exception:
+            login_wall = False
     truncated = raw_truncated or len(body) > MAX_TEXT_CHARS
     text = body[:MAX_TEXT_CHARS]
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -196,5 +229,6 @@ def fetch(ctx, args: dict) -> dict:
         "url": current, "source_ref": current, "status": status, "content_type": ctype,
         "title": title, "text": text, "truncated": truncated, "bytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(), "fetched_at": now, "observed_at": now,
-        "redirects": redirects, "duration_ms": int((time.monotonic() - started) * 1000),
+        "redirects": redirects, "links": links, "login_wall": login_wall,
+        "duration_ms": int((time.monotonic() - started) * 1000),
     }

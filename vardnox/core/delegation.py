@@ -1517,7 +1517,7 @@ def execute_run(home: Path, state, job, timeout: int, *, config: dict,
             now=time.time(), allow_network=dcfg.allow_network,
             publish_endpoints=dcfg.publish_endpoints,
             web_endpoints=dcfg.web_endpoints,
-            browser=_browser_config(config), lock_fd=lock_fd)
+            browser=_browser_config(config), lock_fd=lock_fd, state=state, config=config)
         for sid, previous_row in steps.items():
             if previous_row["status"] == "succeeded" and previous_row["result"]:
                 try:
@@ -1527,7 +1527,8 @@ def execute_run(home: Path, state, job, timeout: int, *, config: dict,
         try:
             from . import isolation
             iso = isolation.load_isolation_config(config)
-            if iso.enabled and step_def["cap"] not in ("model.analyze@1", "web.browse@1"):
+            if iso.enabled and step_def["cap"] not in ("model.analyze@1", "web.browse@1",
+                                                       "state.models@1"):
                 output, used_bytes = isolation.run_step(
                     iso, run_id=run_id, step=step_def, goal_inputs=goal_inputs,
                     step_outputs=ctx.step_outputs,

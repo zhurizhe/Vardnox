@@ -115,6 +115,27 @@ class Fixture(BaseHTTPRequestHandler):
                 {"key": "rule1", "text": "允许外链（需标注出处）", "checked": "2027-01-05"},
                 {"key": "rule2", "text": "允许自荐", "checked": "2027-01-01"},
                 {"key": "rule3", "text": "禁止广告", "checked": "2027-01-05"}])
+        elif path == "/f02/checks.json":
+            self._json(200, [
+                {"id": "c1", "pr": 10, "commit": "abc123", "attempt": 1, "status": "passed"},
+                {"id": "c2", "pr": 10, "commit": "abc123", "attempt": 2, "status": "failed"},
+                {"id": "c3", "pr": 11, "commit": "abc124", "attempt": 1, "status": "pending"},
+                {"id": "c4", "pr": 12, "commit": "abc125", "attempt": 1, "status": "passed"}])
+        elif path == "/f05/balances.json":
+            self._json(200, [
+                {"key": "high", "balance": 150, "local": 140, "currency": "CNY", "expires": "2099-01-01"},
+                {"key": "equal", "balance": 100, "local": 100, "currency": "CNY", "expires": "2099-01-01"},
+                {"key": "low", "balance": 50, "local": 60, "currency": "CNY", "expires": "2099-01-01"},
+                {"key": "expired", "balance": 80, "local": 80, "currency": "CNY", "expired": True},
+                {"key": "usd", "balance": 90, "local": 90, "currency": "USD"},
+                {"key": "missing", "balance": None, "local": 10, "currency": "CNY"}])
+        elif path == "/f09/page.html":
+            self._send(200, "text/html; charset=utf-8",
+                       ("<html><head><title>渠道页</title></head><body>"
+                        "<a href='/ch/entry1'>入口</a>"
+                        "<a href='/admin/delete?id=1'>查看详情</a>"
+                        "<a href='https://other.example/x'>外部</a>"
+                        "</body></html>").encode())
         else:
             self._send(404, "text/plain", b"not found")
 
@@ -175,6 +196,38 @@ enabled = true
 permission = "auto"
 pricing = "free"
 data_classes = ["personal", "public"]
+
+[[models.candidates]]
+alias = "never"
+provider = "p"
+model = "never-model"
+credential = "VNX_TEST_KEY"
+enabled = true
+permission = "auto"
+pricing = "free"
+data_classes = ["personal"]
+
+[[models.candidates]]
+alias = "off"
+provider = "p"
+model = "off-model"
+credential = "VNX_TEST_KEY"
+enabled = false
+permission = "auto"
+pricing = "unknown"
+data_classes = ["personal"]
+
+[[models.candidates]]
+alias = "paid"
+provider = "p"
+model = "paid-model"
+credential = "VNX_TEST_KEY"
+enabled = true
+permission = "paid"
+pricing = "paid"
+unit_price = 10
+currency = "USD"
+data_classes = ["personal"]
 
 [providers.p]
 base_url = "{model_base}/v1"
@@ -282,29 +335,61 @@ def main():
         {"id": "parse1", "cap": "json.parse@1", "text": "step:p1"},
         {"id": "p2", "cap": "web.fetch@1", "url": base + "/f01/page2.json"},
         {"id": "parse2", "cap": "json.parse@1", "text": "step:p2"},
+        {"id": "merged", "cap": "list.merge@1", "inputs": ["step:parse1", "step:parse2"]},
+        {"id": "deduped", "cap": "data.dedupe@1", "items": "step:merged", "key_fields": ["id"]},
+        {"id": "filtered", "cap": "list.filter@1", "items": "step:deduped",
+         "field": "pull_request", "not_exists": True},
         {"id": "prevread", "cap": "file.read@1", "input": "ref:prev"},
         {"id": "prevparse", "cap": "json.parse@1", "text": "step:prevread"},
-        {"id": "diff1", "cap": "data.diff@1", "current": "step:parse1", "previous": "step:prevparse"},
-        {"id": "diff2", "cap": "data.diff@1", "current": "step:parse2", "previous": "step:prevparse"}],
+        {"id": "diff", "cap": "data.diff@1", "current": "step:filtered",
+         "previous": "step:prevparse"}],
         "checks": []}
     res = run_plan(home, root, "f01", plan, {"prev": str(prev)}, env)
-    d1 = res["steps"].get("diff1", {}).get("result") or {}
-    d2 = res["steps"].get("diff2", {}).get("result") or {}
+    diff = res["steps"].get("diff", {}).get("result") or {}
     report["F01"] = {
         "status": "PARTIAL",
         "checks": {
             "task_status": res["task_status"],
-            "task_error": res.get("task_error"), "run_status": res.get("run_status"),
-            "error_code": res.get("error_code"),
             "page2_attempts": res["steps"].get("p2", {}).get("attempts"),
             "page2_recovered": res["steps"].get("p2", {}).get("status") == "succeeded",
-            "diff_page1_counts": d1.get("counts"),
-            "diff_page2_counts": d2.get("counts"),
-            "pr_included": any(i.get("id") == 104 for i in d1.get("added", [])),
+            "merged_count": (res["steps"].get("merged", {}).get("result") or {}).get("count"),
+            "deduped_count": (res["steps"].get("deduped", {}).get("result") or {}).get("count"),
+            "filtered_count": (res["steps"].get("filtered", {}).get("result") or {}).get("count"),
+            "diff_counts": diff.get("counts"),
+            "added_ids": sorted(i.get("id") for i in diff.get("added", [])),
+            "pr_included": any(i.get("id") == 104 for i in diff.get("added", [])),
         },
-        "gaps": ["无列表合并/拼接能力：两页结果无法合成一份当前快照，分页水位仅能逐页对比",
-                 "无字段过滤能力：PR 条目（pull_request）无法确定性排除",
-                 "跨页重复 ID 仅在各页内解析，未做合并去重"]}
+        "gaps": ["缺页时“不推进完整水位”的分页水位语义未在样本内验证（需规则/基线窗口）"]}
+
+    # F02 PR/CI: latest attempt per target commit; pending and no-check are not passes
+    plan = {"revision": 1, "steps": [
+        {"id": "src", "cap": "web.fetch@1", "url": base + "/f02/checks.json"},
+        {"id": "parse", "cap": "json.parse@1", "text": "step:src"},
+        {"id": "target", "cap": "list.filter@1", "items": "step:parse", "field": "commit",
+         "equals": "abc123"},
+        {"id": "sorted", "cap": "list.sort@1", "items": "step:target", "field": "attempt",
+         "order": "desc"},
+        {"id": "latest", "cap": "list.limit@1", "items": "step:sorted", "count": 1},
+        {"id": "pending", "cap": "list.filter@1", "items": "step:parse", "field": "commit",
+         "equals": "abc124"},
+        {"id": "none", "cap": "list.filter@1", "items": "step:parse", "field": "commit",
+         "equals": "abc126"}], "checks": []}
+    res = run_plan(home, root, "f02", plan, None, env)
+    latest_items = (res["steps"].get("latest", {}).get("result") or {}).get("items", [])
+    pending_items = (res["steps"].get("pending", {}).get("result") or {}).get("items", [])
+    none_result = res["steps"].get("none", {}).get("result") or {}
+    report["F02"] = {
+        "status": "PASS",
+        "checks": {
+            "task_status": res["task_status"],
+            "latest_attempt": latest_items[0]["attempt"] if latest_items else None,
+            "latest_status": latest_items[0]["status"] if latest_items else None,
+            "latest_not_passed": bool(latest_items and latest_items[0]["status"] != "passed"),
+            "pending_status": pending_items[0]["status"] if pending_items else None,
+            "pending_not_passed": bool(pending_items and pending_items[0]["status"] != "passed"),
+            "no_check_count": none_result.get("count"),
+        },
+        "gaps": ["样本为本地受控数据；真实 GitHub 私有仓库/受限 API 需凭据，未接"]}
 
     # F03 site availability (partial)
     plan = {"revision": 1, "steps": [
@@ -334,46 +419,90 @@ def main():
     # F04 content health (partial)
     plan = {"revision": 1, "steps": [
         {"id": "ok", "cap": "web.fetch@1", "url": base + "/f04/ok.html"},
+        {"id": "okcheck", "cap": "content.check@1", "text": "step:ok",
+         "must_contain": ["MARKER-OK"]},
         {"id": "wrong", "cap": "web.fetch@1", "url": base + "/f04/wrong.html"},
+        {"id": "wrongcheck", "cap": "content.check@1", "text": "step:wrong",
+         "must_contain": ["MARKER-OK"]},
         {"id": "link", "cap": "web.fetch@1", "url": base + "/f04/link.html"},
+        {"id": "links", "cap": "links.screen@1", "links": "step:link", "base_url": base + "/"},
         {"id": "missing", "cap": "web.fetch@1", "url": base + "/f04/missing"},
         {"id": "redir", "cap": "web.fetch@1", "url": base + "/f04/redirect-ok"}], "checks": []}
     res = run_plan(home, root, "f04", plan, None, env)
     steps = res["steps"]
+    link_urls = [i["url"] for i in ((steps.get("links", {}).get("result") or {}).get("items") or [])]
     report["F04"] = {
         "status": "PARTIAL",
         "checks": {
-            "ok_has_marker": "MARKER-OK" in ((steps.get("ok", {}).get("result") or {}).get("text") or ""),
-            "wrong_status": (steps.get("wrong", {}).get("result") or {}).get("status"),
-            "wrong_lacks_marker": "MARKER-OK" not in ((steps.get("wrong", {}).get("result") or {}).get("text") or ""),
+            "task_status": res["task_status"],
+            "ok_marker_passed": (steps.get("okcheck", {}).get("result") or {}).get("passed"),
+            "wrong_marker_passed": (steps.get("wrongcheck", {}).get("result") or {}).get("passed"),
+            "wrong_missing": (steps.get("wrongcheck", {}).get("result") or {}).get("missing"),
+            "extracted_link": base + "/f04/missing" in link_urls,
             "missing_status": (steps.get("missing", {}).get("result") or {}).get("status"),
             "redirect_final_url": (steps.get("redir", {}).get("result") or {}).get("url"),
             "redirect_count": len((steps.get("redir", {}).get("result") or {}).get("redirects", [])),
         },
-        "gaps": ["无“期望标记包含/缺失”检查能力：需模型或新增检查能力",
-                 "web.fetch 不提取页面链接：相对链接 404 需逐条另抓；web.browse 才有 links",
-                 "页面限额用尽未在样本内触达"]}
+        "gaps": ["页面限额用尽与“未查项不能报正常”的汇总判定未在样本内触达"]}
+
+    # F05 model quota threshold (partial: expiry/API-error branches modeled by filters)
+    calls_before = STATE["model_calls"]
+    plan = {"revision": 1, "steps": [
+        {"id": "src", "cap": "web.fetch@1", "url": base + "/f05/balances.json"},
+        {"id": "parse", "cap": "json.parse@1", "text": "step:src"},
+        {"id": "cny", "cap": "list.filter@1", "items": "step:parse", "field": "currency",
+         "equals": "CNY"},
+        {"id": "active", "cap": "list.filter@1", "items": "step:cny", "field": "expired",
+         "not_exists": True},
+        {"id": "check", "cap": "number.threshold@1", "items": "step:active",
+         "value_field": "balance", "threshold": 100, "operator": "le",
+         "baseline_field": "local"}], "checks": []}
+    res = run_plan(home, root, "f05", plan, None, env)
+    check = res["steps"].get("check", {}).get("result") or {}
+    by_key = {e.get("item_key"): e for e in check.get("items", [])}
+    report["F05"] = {
+        "status": "PARTIAL",
+        "checks": {
+            "task_status": res["task_status"],
+            "cny_count": (res["steps"].get("cny", {}).get("result") or {}).get("count"),
+            "active_count": (res["steps"].get("active", {}).get("result") or {}).get("count"),
+            "alerts": check.get("alerts"),
+            "unknowns": check.get("unknowns"),
+            "equal_alert": by_key.get("equal", {}).get("alert"),
+            "low_alert": by_key.get("low", {}).get("alert"),
+            "high_alert": by_key.get("high", {}).get("alert"),
+            "missing_alert": by_key.get("missing", {}).get("alert"),
+            "missing_reason": by_key.get("missing", {}).get("reason"),
+            "diff_high": by_key.get("high", {}).get("diff"),
+            "diff_low": by_key.get("low", {}).get("diff"),
+            "model_calls_during": STATE["model_calls"] - calls_before,
+        },
+        "gaps": ["接口异常与恢复的时序样本未建模（仅以币种/过期过滤演示未知项）"]}
 
     # F07 demand collection (partial)
     plan = {"revision": 1, "steps": [
         {"id": "src", "cap": "web.fetch@1", "url": base + "/f07/items.json"},
         {"id": "parse", "cap": "json.parse@1", "text": "step:src"},
-        {"id": "dedupe", "cap": "data.dedupe@1", "items": "step:parse"}], "checks": []}
+        {"id": "dedupe", "cap": "data.dedupe@1", "items": "step:parse", "key_fields": ["title"]}],
+        "checks": []}
     res = run_plan(home, root, "f07", plan, None, env)
     ded = res["steps"].get("dedupe", {}).get("result") or {}
     items = ded.get("items", [])
+    a_item = next((i for i in items if i.get("title") == "需求A"), {})
+    b_item = next((i for i in items if i.get("title") == "需求B"), {})
     report["F07"] = {
-        "status": "PARTIAL",
+        "status": "PASS",
         "checks": {
             "task_status": res["task_status"],
             "count_before": (res["steps"].get("parse", {}).get("result") or {}).get("count"),
             "count_after": ded.get("count"),
-            "tracking_merged": any(len(i.get("original_urls", [])) >= 2 for i in items),
-            "missing_date_preserved": any(i.get("title") == "需求B" and "date" not in i for i in items),
-            "repost_not_merged": sum(1 for i in items if i.get("title") == "需求A") >= 2,
+            "tracking_merged": len(a_item.get("original_urls", [])) >= 3,
+            "repost_merged": any("/f07/repost" in u for u in a_item.get("original_urls", [])),
+            "date_uncertain": a_item.get("date_uncertain"),
+            "dates": a_item.get("dates"),
+            "missing_date_preserved": "date" not in b_item,
         },
-        "gaps": ["转载去重：不同 URL 同标题内容未合并（无内容指纹/转载判定能力）",
-                 "日期缺失未补写（符合预期），但“不确定日期”标注需模型或新字段"]}
+        "gaps": ["转载判定按指定 key_fields（样本用标题）合并；不同标题的转载仍需内容指纹或模型判断"]}
 
     # F08 screening with stub model and model-unavailable branch
     plan = {"revision": 1, "steps": [
@@ -402,15 +531,41 @@ def main():
         "no_model_error_code": res2["error_code"],
     })
 
+    # F06 model availability snapshot (state.models@1)
+    calls_before = STATE["model_calls"]
+    plan = {"revision": 1, "steps": [{"id": "models", "cap": "state.models@1"}], "checks": []}
+    res = run_plan(home, root, "f06", plan, None, env)
+    models = res["steps"].get("models", {}).get("result") or {}
+    by_alias = {c["alias"]: c for c in models.get("candidates", [])}
+    report["F06"] = {
+        "status": "PARTIAL",
+        "checks": {
+            "task_status": res["task_status"],
+            "candidate_aliases": sorted(by_alias),
+            "stub_enabled_free": bool(by_alias.get("stub", {}).get("enabled"))
+            and by_alias.get("stub", {}).get("pricing") == "free",
+            "off_disabled": by_alias.get("off", {}).get("enabled") is False,
+            "paid_flag": by_alias.get("paid", {}).get("permission") == "paid",
+            "never_called_absent": "never" not in models.get("last_attempts", {}),
+            "stub_last_attempt": (models.get("last_attempts", {}).get("stub") or {}).get("outcome"),
+            "cooldowns_type": isinstance(models.get("cooldowns"), list),
+            "observed_at": models.get("observed_at"),
+            "model_calls_during": STATE["model_calls"] - calls_before,
+        },
+        "gaps": ["冷却状态样本未触发（cooldowns 为空列表）；快照过期判定依赖调用方按 observed_at 判断"]}
+
     # F09 channel discovery (partial)
     plan = {"revision": 1, "steps": [
         {"id": "src", "cap": "web.fetch@1", "url": base + "/f09/items.json"},
         {"id": "parse", "cap": "json.parse@1", "text": "step:src"},
         {"id": "dedupe", "cap": "data.dedupe@1", "items": "step:parse"},
+        {"id": "page", "cap": "web.fetch@1", "url": base + "/f09/page.html"},
+        {"id": "links", "cap": "links.screen@1", "links": "step:page", "base_url": base + "/"},
         {"id": "login", "cap": "web.fetch@1", "url": base + "/login-wall"}], "checks": []}
     res = run_plan(home, root, "f09", plan, None, env)
     ded = res["steps"].get("dedupe", {}).get("result") or {}
     login = res["steps"].get("login", {}).get("result") or {}
+    screen = res["steps"].get("links", {}).get("result") or {}
     report["F09"] = {
         "status": "PARTIAL",
         "checks": {
@@ -418,11 +573,12 @@ def main():
             "count_after": ded.get("count"),
             "entry_tracking_merged": any(len(i.get("original_urls", [])) >= 2 for i in ded.get("items", [])),
             "same_name_other_site_kept": sum(1 for i in ded.get("items", []) if i.get("title") == "渠道X") >= 2,
-            "login_wall_status": login.get("status"),
+            "login_wall_flag": login.get("login_wall"),
+            "write_like_count": screen.get("write_like_count"),
+            "external_count": screen.get("external_count"),
         },
         "gaps": ["同渠道不同入口（不同路径）未合并：无渠道归并/判定能力",
-                 "登录墙识别仅 web.browse 返回 login_required；web.fetch 仅返回 200 页面文本",
-                 "隐藏写入链接检测需链接提取与判定能力（web.browse 有 links，未做写入分类）"]}
+                 "隐藏写入链接由关键词筛查标记为待核实（非授权判断）；真实页面写入控件仍以不点击为原则"]}
 
     # F11 channel rule change tracking (partial)
     plan = {"revision": 1, "steps": [
@@ -455,15 +611,7 @@ def main():
         },
         "gaps": ["临时失败不清基线、恢复不重复提醒需周期规则窗口（委派基线逻辑已有离线单测，本样本未跑）"]}
 
-    # Scenarios blocked by missing deterministic capabilities / live state access
-    report["F02"] = {"status": "BLOCKED", "gaps": [
-        "需按目标提交与最新尝试筛选检查归属（过滤/选择/分组能力缺失）",
-        "web.fetch 不带凭据：GitHub 私有仓库或受限 API 不可用（仅公开接口）"]}
-    report["F05"] = {"status": "BLOCKED", "gaps": [
-        "需数值比较与阈值告警（≤ 阈值）能力，现有目录无比较/算术能力且要求零模型调用",
-        "本地账本不在委派可读根内（仅允许根文件）"]}
-    report["F06"] = {"status": "BLOCKED", "gaps": [
-        "需读取运行库中的配置/尝试/冷却状态；委派能力只能读允许根内文件，需导出快照或本地状态能力"]}
+    # Remaining scenario depends on real model judgment
     report["F10"] = {"status": "PARTIAL", "checks": {
         "note": "规则分类/冲突判定依赖模型分析；替身模型仅验证管线，真实判断未验证",
         "fixture_pages": ["官方禁止", "条件允许", "第三方声称允许", "规则冲突", "缺页404"]},

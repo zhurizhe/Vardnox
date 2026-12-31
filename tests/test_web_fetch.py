@@ -41,6 +41,17 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif self.path == "/big":
             self._send(200, "text/plain", ("x" * (600 * 1024)).encode("utf-8"))
+        elif self.path == "/links.html":
+            self._send(200, "text/html; charset=utf-8",
+                       ("<html><head><title>链接页</title></head><body>"
+                        "<a href='/f04/missing'>broken</a>"
+                        "<a href='/admin/delete?id=1'>查看详情</a>"
+                        "<a href='https://other.example/x'>外部</a>"
+                        "</body></html>").encode("utf-8"))
+        elif self.path == "/login-wall":
+            self._send(200, "text/html; charset=utf-8",
+                       ("<html><head><title>请登录</title></head><body>"
+                        "<p>请先登录后查看内容</p></body></html>").encode("utf-8"))
         else:
             self._send(404, "text/plain", b"not found")
 
@@ -150,6 +161,16 @@ class WebFetchTests(unittest.TestCase):
         out = self.run_fetch(self.base + "/missing")
         self.assertEqual(out["status"], 404)
         self.assertIn("not found", out["text"])
+
+    def test_html_links_and_login_wall_flags(self):
+        out = self.run_fetch(self.base + "/links.html")
+        urls = [item["url"] for item in out["links"]]
+        self.assertIn(self.base + "/f04/missing", urls)
+        self.assertIn(self.base + "/admin/delete?id=1", urls)
+        self.assertIn("https://other.example/x", urls)
+        self.assertFalse(out["login_wall"])
+        wall = self.run_fetch(self.base + "/login-wall")
+        self.assertTrue(wall["login_wall"])
 
     def test_config_web_endpoints_validation(self):
         cfg = load_delegation_config({"delegation": {

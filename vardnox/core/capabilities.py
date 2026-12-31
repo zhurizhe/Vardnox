@@ -81,7 +81,7 @@ CATALOG: dict[str, Capability] = {
     ),
     "data.dedupe@1": Capability(
         "data.dedupe@1", "compute", ("personal", "public"), 10, "free", True,
-        {"items": _types(list)},
+        {"items": _types(list), "key_fields": _types(list)},
         ("items",),
         "Canonicalize URLs and deduplicate items while retaining all sources.",
     ),
@@ -90,6 +90,57 @@ CATALOG: dict[str, Capability] = {
         {"text": _types(str), "field": _types(str)},
         ("text",),
         "Parse a JSON list (or a named field) into items for comparison.",
+    ),
+    "list.merge@1": Capability(
+        "list.merge@1", "compute", ("personal", "public"), 10, "free", True,
+        {"inputs": _types(list)},
+        ("inputs",),
+        "Concatenate several item lists (step/ref references or inline lists) in order.",
+    ),
+    "list.filter@1": Capability(
+        "list.filter@1", "compute", ("personal", "public"), 10, "free", True,
+        {"items": _types(list), "field": _types(str), "equals": _types(object),
+         "not_equals": _types(object), "exists": _types(bool), "not_exists": _types(bool),
+         "in": _types(list), "not_in": _types(list), "contains": _types(str)},
+        ("items", "field"),
+        "Keep items matching all given field conditions (equals/exists/in/contains...).",
+    ),
+    "list.sort@1": Capability(
+        "list.sort@1", "compute", ("personal", "public"), 10, "free", True,
+        {"items": _types(list), "field": _types(str), "order": _types(str)},
+        ("items", "field"),
+        "Stable sort of items by one field; missing values are placed last.",
+    ),
+    "list.limit@1": Capability(
+        "list.limit@1", "compute", ("personal", "public"), 10, "free", True,
+        {"items": _types(list), "count": _types(int), "from": _types(str)},
+        ("items", "count"),
+        "Take the first or last N items.",
+    ),
+    "number.threshold@1": Capability(
+        "number.threshold@1", "compute", ("personal", "public"), 10, "free", True,
+        {"items": _types(list), "value_field": _types(str), "threshold": _types(int, float),
+         "threshold_field": _types(str), "operator": _types(str), "baseline_field": _types(str)},
+        ("items",),
+        "Compare numeric values with a threshold (le/lt/ge/gt/eq/ne); missing values stay unknown.",
+    ),
+    "content.check@1": Capability(
+        "content.check@1", "compute", ("personal", "public"), 10, "free", True,
+        {"text": _types(str), "must_contain": _types(list), "must_not_contain": _types(list)},
+        ("text",),
+        "Check that text contains required markers and none of the forbidden markers.",
+    ),
+    "links.screen@1": Capability(
+        "links.screen@1", "compute", ("personal", "public"), 10, "free", True,
+        {"links": _types(list), "base_url": _types(str)},
+        ("links",),
+        "Classify extracted links as external or write-like (login/delete/upload/...) for review.",
+    ),
+    "state.models@1": Capability(
+        "state.models@1", "read", ("personal", "public"), 10, "free", True,
+        {},
+        (),
+        "Read-only snapshot of configured model candidates, cooldowns and last attempts.",
     ),
     "model.analyze@1": Capability(
         "model.analyze@1", "model", ("personal", "public"), 120, "model", True,
@@ -215,7 +266,7 @@ class Context:
                  now: float | None = None, allow_network: bool = False,
                  publish_endpoints: tuple[str, ...] = (),
                  web_endpoints: tuple[str, ...] = (),
-                 browser=None, lock_fd: int | None = None):
+                 browser=None, lock_fd: int | None = None, state=None, config: dict | None = None):
         self.home = home
         self.run_id = run_id
         self.allowed_roots = [Path(root).resolve() for root in allowed_roots]
@@ -229,6 +280,8 @@ class Context:
         self.web_endpoints = tuple(web_endpoints)
         self.browser = browser
         self.lock_fd = lock_fd
+        self.state = state
+        self.config = config
         self.used_bytes = 0
         self.run_dir = home / "runtime/delegation" / str(run_id)
         self.step_outputs: dict = {}
@@ -643,14 +696,22 @@ def _data_dedupe(ctx: Context, args: dict) -> dict:
         items = items.get("items", [])
     if not isinstance(items, list):
         raise CapabilityError("invalid_input", "items must be a list")
+    key_fields = args.get("key_fields")
+    if key_fields is not None and (not isinstance(key_fields, list) or not key_fields
+                                   or any(not isinstance(f, str) or not f for f in key_fields)):
+        raise CapabilityError("invalid_input", "key_fields must be a nonempty list of field names")
     seen = {}
     order = []
     for item in items:
         if not isinstance(item, dict):
             raise CapabilityError("invalid_input", "dedupe items must be objects")
         url = item.get("url")
-        key = _canonical_url(url) if isinstance(url, str) and url.strip() else json.dumps(
-            {k: item.get(k) for k in ("title", "date", "label")}, sort_keys=True, ensure_ascii=False)
+        if key_fields:
+            key = "fields:" + json.dumps({f: item.get(f) for f in key_fields},
+                                         sort_keys=True, ensure_ascii=False)
+        else:
+            key = _canonical_url(url) if isinstance(url, str) and url.strip() else json.dumps(
+                {k: item.get(k) for k in ("title", "date", "label")}, sort_keys=True, ensure_ascii=False)
         if key in seen:
             existing = seen[key]
             sources = existing.setdefault("sources", [])
@@ -658,11 +719,29 @@ def _data_dedupe(ctx: Context, args: dict) -> dict:
                 sources.append(item["source"])
             if item.get("url") and item["url"] not in existing.setdefault("original_urls", []):
                 existing["original_urls"].append(item["url"])
+            if key_fields:
+                dates = existing.setdefault("dates", [])
+                if existing.get("date") is not None and existing["date"] not in dates:
+                    dates.append(existing["date"])
+                if item.get("date") is not None and item["date"] not in dates:
+                    dates.append(item["date"])
+                if len(dates) > 1:
+                    existing["date_uncertain"] = True
+                if existing.get("date") is None and item.get("date") is not None:
+                    existing["date"] = item["date"]
             continue
         copy = dict(item)
-        copy["canonical_url"] = key if key.startswith("http") else None
-        copy["sources"] = [item["source"]] if item.get("source") else []
-        copy["original_urls"] = [url] if isinstance(url, str) else []
+        if key_fields:
+            if item.get("source"):
+                copy["sources"] = [item["source"]]
+            if isinstance(url, str) and url:
+                copy["original_urls"] = [url]
+            if item.get("date") is not None:
+                copy["dates"] = [item["date"]]
+        else:
+            copy["canonical_url"] = key if key.startswith("http") else None
+            copy["sources"] = [item["source"]] if item.get("source") else []
+            copy["original_urls"] = [url] if isinstance(url, str) else []
         seen[key] = copy
         order.append(key)
     output = [seen[k] for k in order]
@@ -754,6 +833,22 @@ def _web_browse(ctx: Context, args: dict) -> dict:
 
 HANDLERS["web.fetch@1"] = _web_fetch
 HANDLERS["web.browse@1"] = _web_browse
+
+
+def _dataops_handler(name: str):
+    def handler(ctx: Context, args: dict) -> dict:
+        from . import dataops
+        return getattr(dataops, name)(ctx, args)
+    return handler
+
+
+for _cap_id, _fn in {
+    "list.merge@1": "list_merge", "list.filter@1": "list_filter", "list.sort@1": "list_sort",
+    "list.limit@1": "list_limit", "number.threshold@1": "number_threshold",
+    "content.check@1": "content_check", "links.screen@1": "links_screen",
+    "state.models@1": "state_models",
+}.items():
+    HANDLERS[_cap_id] = _dataops_handler(_fn)
 _register_publish()
 
 
