@@ -12,16 +12,19 @@ from .errors import HINTS
 from .policy import Policy
 from .schedule import advance_due, initial_due
 
-CURRENT_SCHEMA = 7
+CURRENT_SCHEMA = 8
 
 
 class State:
-    def __init__(self, home: Path, *, migrate: bool = True):
+    def __init__(self, home: Path, *, migrate: bool = True, dot_migrate: bool = False):
         database = home / "tasks/state.sqlite3"
         self.role = None
+        dot = False
         config_path = home / "config.toml"
         if config_path.is_file():
             config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+            from ..dot.store import enabled
+            dot = enabled(config)
             queue = config.get("task_queue")
             if queue is not None:
                 if not isinstance(queue, dict) or set(queue) != {"role", "database"}:
@@ -49,10 +52,19 @@ class State:
         self.approval_timeout = 600
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         if version > CURRENT_SCHEMA:
+            self.db.close()
             raise RuntimeError("Database schema is newer than this program; upgrade Vardnox or restore a backup")
+        if version == 8 and not dot and migrate:
+            self.db.close()
+            raise RuntimeError("Dot database requires [dot] enabled=true")
+        existing = version > 0 or self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone() is not None
+        if dot and migrate and version < 8 and existing and not dot_migrate:
+            self.db.close()
+            raise RuntimeError("Dot requires explicit v8 migration; stop writers and back up first")
         # Read-only entry points open an existing home without upgrading it;
         # they must never rewrite a migrated database just to show status.
-        if migrate and version < CURRENT_SCHEMA:
+        if migrate and version < (8 if dot else 7):
             # Two CLI processes may open an old home at the same time.
             with self.write_transaction():
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
@@ -76,6 +88,9 @@ class State:
                     version = 6
                 if version < 7:
                     self._migrate_v7()
+                if dot and version < 8:
+                    from ..dot.store import migrate as migrate_dot
+                    migrate_dot(self.db)
         if self.db.execute("PRAGMA user_version").fetchone()[0] >= 7:
             if self.role is not None and migrate:
                 with self.write_transaction():
@@ -87,6 +102,9 @@ class State:
             if self.role is not None and not split:
                 self.db.close()
                 raise ValueError("Shared task database must first be opened by a worker")
+        if self.db.execute("PRAGMA user_version").fetchone()[0] == 8:
+            # Dot's two roles share the instance attempt gate.
+            self.policy = Policy(self.db)
 
     @property
     def worker_role(self):

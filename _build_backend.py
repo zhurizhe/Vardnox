@@ -154,6 +154,15 @@ def prepare_metadata_for_build_wheel(metadata_directory: str, config_settings=No
 def build_wheel(wheel_directory: str, config_settings=None, metadata_directory=None) -> str:
     project = _load_project()
     files = _package_files()
+    if (config_settings or {}).get("edition") == "dot":
+        core = {"__init__", "errors", "governance", "memory", "outbox", "policy",
+                "schedule", "service_state", "state"}
+        keep = {"vardnox/" + name + ".py" for name in (
+            "__init__", "__main__", "home", "slack", "editions/__init__", "editions/app_server")}
+        keep.update("vardnox/core/" + name + ".py" for name in core)
+        files = {k: v for k, v in files.items() if k in keep or k.startswith("vardnox/dot/")}
+        # Reuse the entrypoint and handlers without shipping legacy CLI commands.
+        files["vardnox/core/gateway.py"] = b"from ..dot.cli import cli\n"
     files.update(_dist_info_files(project))
     return _write_wheel(wheel_directory, files)
 

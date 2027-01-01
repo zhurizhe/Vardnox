@@ -1,5 +1,7 @@
 # Vardnox 架构与交接
 
+> 下一阶段以 [Dot 技术设计与代码取舍](dot-design.zh-CN.md) 为准。下文描述旧路径，不能据此判断新方案已实现。
+
 本文描述已有架构。入口投递、任务定义、协议与额度、发布对账的变更见 [P0–P3 技术设计](delegation-design.zh-CN.md)，离线实现与验证边界见[验证记录](delegation-validation.zh-CN.md)。
 
 沿用仓库名称 Vardnox。原讨论中的 Dot 指一个用户自托管的个人 AI 实例。

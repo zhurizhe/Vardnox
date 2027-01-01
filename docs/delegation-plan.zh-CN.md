@@ -1,5 +1,7 @@
 # 通用自主执行与任务委派 · 开发计划
 
+> **历史规格 · P0–P3。** 保留用于复核旧实现和验收记录。下一阶段请读 [Dot 开发计划](dot-plan.zh-CN.md)，新方案尚未开发。
+
 2026-12-30 · 离线实现与自动化验收完成，基线 `8e8dbaf` + 本轮改动。[产品需求](delegation-product.zh-CN.md) · [技术设计](delegation-design.zh-CN.md) · [验收用例](delegation-tests.zh-CN.md) · [验证记录](delegation-validation.zh-CN.md)
 
 **当前状态**　任务 01–10、12 已实现并通过离线自动化验收；任务 04 的真实私信实联已于 2026-12-31 在 `vardnox-test` 隔离实例通过（真实 Slack + Kado，#5/#6，见验证记录）；主机资源限额（X05 部分）与按角色身份隔离（X04，受控替身）同日实现并实测通过；任务 11 的真实免费路由切换未验证（仅有替身证据）；P3 的真实平台只读连接与 X06 未执行；F01–F11 见[业务样本验证记录](business-samples-validation.zh-CN.md)。详见验证记录。

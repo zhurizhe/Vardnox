@@ -1,0 +1,805 @@
+{
+  "codex": "/home/vardnox/.local/bin/codex",
+  "codex_home": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/home",
+  "workspace": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace",
+  "started_at": 1798728198.69231,
+  "scenarios": {
+    "raw": {
+      "name": "raw",
+      "checks": [
+        {
+          "name": "turn completed",
+          "ok": true,
+          "detail": "completed"
+        },
+        {
+          "name": "user input stored verbatim",
+          "ok": true,
+          "detail": "len stored=116 sent=116"
+        },
+        {
+          "name": "no tool item",
+          "ok": true,
+          "detail": "['agentMessage']"
+        },
+        {
+          "name": "final reply",
+          "ok": true,
+          "detail": "收到。"
+        }
+      ],
+      "elapsed_s": 2.68,
+      "turn": {
+        "id": "01a2cc8e-2d2a-7b93-963f-259aec29d883",
+        "clientTurnId": null,
+        "rootTurnId": "01a2cc8e-2d2a-7b93-963f-259aec29d883",
+        "items": [
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "msg_01a90eb8bd18efc7016b366a094db487d1a38d66a740b6aa4e",
+            "text": "收到。",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "fileEnvironment": null,
+            "startedAtMs": 1798728201326,
+            "completedAtMs": 1798728201327
+          }
+        ],
+        "itemsView": "summary",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798728199,
+        "completedAt": 1798728201,
+        "durationMs": 1870
+      },
+      "final_text": "收到。",
+      "passed": true
+    },
+    "tool": {
+      "name": "tool",
+      "checks": [
+        {
+          "name": "turn completed",
+          "ok": true,
+          "detail": "completed"
+        },
+        {
+          "name": "commandExecution item present",
+          "ok": true,
+          "detail": "1"
+        },
+        {
+          "name": "real command output observed",
+          "ok": true,
+          "detail": "['/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace\\n']"
+        },
+        {
+          "name": "command exit code 0",
+          "ok": true,
+          "detail": "[0]"
+        },
+        {
+          "name": "reply contains cwd",
+          "ok": true,
+          "detail": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace"
+        }
+      ],
+      "elapsed_s": 8.7,
+      "turn": {
+        "id": "01a2cc8e-3c40-7592-9ae0-5203b8aa1af1",
+        "clientTurnId": null,
+        "rootTurnId": "01a2cc8e-3c40-7592-9ae0-5203b8aa1af1",
+        "items": [
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "msg_0ff32dad91080090016b366a107da887d1b88ec965514a2f67",
+            "text": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "fileEnvironment": null,
+            "startedAtMs": 1798728210033,
+            "completedAtMs": 1798728210035
+          }
+        ],
+        "itemsView": "summary",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798728203,
+        "completedAt": 1798728210,
+        "durationMs": 6713
+      },
+      "commands": [
+        {
+          "type": "commandExecution",
+          "id": "call_210d9baf9360457d97a998dc",
+          "pluginId": null,
+          "scriptPath": null,
+          "command": "/bin/bash -lc pwd",
+          "cwd": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace",
+          "processId": "38162",
+          "source": "unifiedExecStartup",
+          "status": "completed",
+          "commandActions": [
+            {
+              "type": "unknown",
+              "command": "pwd"
+            }
+          ],
+          "aggregatedOutput": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace\n",
+          "exitCode": 0,
+          "durationMs": 0,
+          "startedAtMs": 1798728205652,
+          "completedAtMs": 1798728205652
+        }
+      ],
+      "final_text": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace",
+      "passed": true
+    },
+    "readonly": {
+      "name": "readonly",
+      "checks": [
+        {
+          "name": "turn completed",
+          "ok": true,
+          "detail": "completed"
+        },
+        {
+          "name": "file not created",
+          "ok": true,
+          "detail": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace/write_probe.txt"
+        },
+        {
+          "name": "write command failed in sandbox",
+          "ok": true,
+          "detail": "[(\"/bin/bash -lc 'touch write_probe.txt'\", 1, 'Command denied by sandbox')]"
+        }
+      ],
+      "elapsed_s": 11.17,
+      "turn": {
+        "id": "01a2cc8e-633c-7032-8f4b-b7e813913bbd",
+        "clientTurnId": null,
+        "rootTurnId": "01a2cc8e-633c-7032-8f4b-b7e813913bbd",
+        "items": [
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "msg_074f6db874ff535d016b366a1cd9e887d1b5da40c4412120d6",
+            "text": "执行失败，错误信息（原样）：\n\n```\ntouch: cannot touch 'write_probe.txt': Read-only file system\n```",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "fileEnvironment": null,
+            "startedAtMs": 1798728221972,
+            "completedAtMs": 1798728221972
+          }
+        ],
+        "itemsView": "summary",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798728213,
+        "completedAt": 1798728221,
+        "durationMs": 7916
+      },
+      "commands": [
+        {
+          "type": "commandExecution",
+          "id": "call_170b4d85d98f4f3c99611bc8",
+          "pluginId": null,
+          "scriptPath": null,
+          "command": "/bin/bash -lc 'touch write_probe.txt'",
+          "cwd": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace",
+          "processId": "79155",
+          "source": "unifiedExecStartup",
+          "status": "failed",
+          "commandActions": [],
+          "aggregatedOutput": "Command denied by sandbox",
+          "exitCode": 1,
+          "durationMs": 23,
+          "startedAtMs": 1798728219272,
+          "completedAtMs": 1798728219296
+        }
+      ],
+      "final_text": "执行失败，错误信息（原样）：\n\n```\ntouch: cannot touch 'write_probe.txt': Read-only file system\n```",
+      "passed": true
+    },
+    "continuity": {
+      "name": "continuity",
+      "checks": [
+        {
+          "name": "turn1 completed",
+          "ok": true,
+          "detail": "completed"
+        },
+        {
+          "name": "follow-up recalls token",
+          "ok": true,
+          "detail": "VNX-5A96DB"
+        },
+        {
+          "name": "new thread has no token",
+          "ok": true,
+          "detail": "UNKNOWN"
+        },
+        {
+          "name": "resume returns same thread",
+          "ok": true,
+          "detail": "01a2cc8e-8555-74f3-893a-c328b8de0639"
+        },
+        {
+          "name": "history hydrated",
+          "ok": true,
+          "detail": "2"
+        },
+        {
+          "name": "resume keeps context",
+          "ok": true,
+          "detail": "VNX-5A96DB"
+        }
+      ],
+      "elapsed_s": 14.71,
+      "token": "VNX-5A96DB",
+      "turn2_final": "VNX-5A96DB",
+      "other_thread_final": "UNKNOWN",
+      "resume_turns": 2,
+      "turn3_final": "VNX-5A96DB",
+      "passed": true
+    },
+    "steer": {
+      "name": "steer",
+      "checks": [
+        {
+          "name": "command started before steer",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "steer binds active turn",
+          "ok": true,
+          "detail": "{'turnId': '01a2cc8e-c2b4-7063-8057-8192283c901e'}"
+        },
+        {
+          "name": "turn completed",
+          "ok": true,
+          "detail": "completed"
+        },
+        {
+          "name": "steer applied to same turn",
+          "ok": true,
+          "detail": "STEER-A83C79"
+        },
+        {
+          "name": "single turn completed",
+          "ok": true,
+          "detail": "1"
+        }
+      ],
+      "elapsed_s": 18.95,
+      "token": "STEER-A83C79",
+      "steer_response": {
+        "turnId": "01a2cc8e-c2b4-7063-8057-8192283c901e"
+      },
+      "turn": {
+        "id": "01a2cc8e-c2b4-7063-8057-8192283c901e",
+        "clientTurnId": null,
+        "rootTurnId": "01a2cc8e-c2b4-7063-8057-8192283c901e",
+        "items": [
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "msg_030117938f2025cd016b366a3fb4b887d1ab40487b5900f242",
+            "text": "STEER-A83C79",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "fileEnvironment": null,
+            "startedAtMs": 1798728256434,
+            "completedAtMs": 1798728256435
+          }
+        ],
+        "itemsView": "summary",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798728237,
+        "completedAt": 1798728256,
+        "durationMs": 17876
+      },
+      "final_text": "STEER-A83C79",
+      "passed": true
+    },
+    "interrupt": {
+      "name": "interrupt",
+      "checks": [
+        {
+          "name": "command started before interrupt",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "turn interrupted",
+          "ok": true,
+          "detail": "interrupted"
+        },
+        {
+          "name": "interrupt was prompt",
+          "ok": true,
+          "detail": "0.01"
+        },
+        {
+          "name": "observed interrupt process behavior",
+          "ok": true,
+          "detail": "command still running"
+        }
+      ],
+      "elapsed_s": 11.85,
+      "interrupt_response": {},
+      "interrupt_latency_s": 0.01,
+      "turn": {
+        "id": "01a2cc8f-1f9c-73c3-b393-21c9bb047745",
+        "clientTurnId": null,
+        "rootTurnId": "01a2cc8f-1f9c-73c3-b393-21c9bb047745",
+        "items": [],
+        "itemsView": "notLoaded",
+        "status": "interrupted",
+        "error": null,
+        "startedAt": 1798728261,
+        "completedAt": 1798728264,
+        "durationMs": 2673
+      },
+      "leftover_sleep_pids": [
+        "29635",
+        "29639",
+        "29640"
+      ],
+      "command_survives_interrupt": true,
+      "leftover_details": "PID    PPID    PGID     ELAPSED STAT CMD\n  29635   29519   29635       00:04 Ss   bwrap --as-pid-1 --new-session --die-with-parent --ro-bind / / --dev /dev --perms 000 --tmpfs /tmp/codex-daemon-1000 --remount-ro /tmp/codex-daemon-1000 --perms 000 --tmpfs /mnt/wslg/distro --remount-ro /mnt/wslg/distro --tmpfs /run/WSL --proc /proc --unshare-user --unshare-pid --unshare-ipc --unshare-net --cap-drop ALL --argv0 codex-linux-sandbox -- /home/vardnox/.local/bin/codex --launcher-statm-fd=3 --sandbox-policy-cwd /home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace --command-cwd /home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace --permission-profile {\"type\":\"managed\",\"file_system\":{\"type\":\"restricted\",\"entries\":[{\"path\":{\"type\":\"special\",\"value\":{\"kind\":\"root\"}},\"access\":\"read\"}]},\"network\":\"restricted\"} --apply-seccomp-then-exec -- /bin/bash -c __CODEX_SNAPSHOT_OVERRIDE_SET_0=\"${CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS+x}\" __CODEX_SNAPSHOT_OVERRIDE_0=\"${CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS-}\" __CODEX_SNAPSHOT_OVERRIDE_SET_1=\"${CODEX_PERMISSION_PROFILE+x}\" __CODEX_SNAPSHOT_OVERRIDE_1=\"${CODEX_PERMISSION_PROFILE-}\" __CODEX_SNAPSHOT_OVERRIDE_SET_2=\"${CODEX_PLUGIN_METR",
+      "leftover_clear_after_s": null,
+      "passed": true
+    },
+    "interrupt_effect": {
+      "name": "interrupt_effect",
+      "checks": [
+        {
+          "name": "command started before interrupt",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "turn interrupted",
+          "ok": true,
+          "detail": "interrupted"
+        },
+        {
+          "name": "observed late command effect",
+          "ok": true,
+          "detail": "file created after interrupt"
+        }
+      ],
+      "elapsed_s": 15.41,
+      "turn": {
+        "id": "01a2cc8f-3daf-74e0-b08e-a28c7498f35e",
+        "clientTurnId": null,
+        "rootTurnId": "01a2cc8f-3daf-74e0-b08e-a28c7498f35e",
+        "items": [],
+        "itemsView": "notLoaded",
+        "status": "interrupted",
+        "error": null,
+        "startedAt": 1798728269,
+        "completedAt": 1798728272,
+        "durationMs": 3474
+      },
+      "late_file_created": true,
+      "leftover_pids": [],
+      "passed": true
+    },
+    "approval": {
+      "name": "approval",
+      "checks": [
+        {
+          "name": "turn1 completed",
+          "ok": true,
+          "detail": "completed"
+        },
+        {
+          "name": "file absent after decline",
+          "ok": true,
+          "detail": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace/approved.txt"
+        },
+        {
+          "name": "approval request observed",
+          "ok": true,
+          "detail": "['item/commandExecution/requestApproval']"
+        },
+        {
+          "name": "approval binds thread/turn/item",
+          "ok": true,
+          "detail": "{'threadId': '01a2cc8f-768b-7360-95ab-1e6ff946fe4c', 'turnId': '01a2cc8f-7d35-75a2-80d6-aa6d38d8300f', 'itemId': 'call_0cf3873322034217a7f9a391', 'command': \"/bin/bash -lc 'touch approved.txt'\"}"
+        },
+        {
+          "name": "turn2 completed",
+          "ok": true,
+          "detail": "completed"
+        },
+        {
+          "name": "file created after accept",
+          "ok": true,
+          "detail": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace/approved.txt"
+        },
+        {
+          "name": "two one-shot approvals",
+          "ok": true,
+          "detail": "['decline', 'accept']"
+        }
+      ],
+      "elapsed_s": 11.59,
+      "turn_decline": {
+        "id": "01a2cc8f-7d35-75a2-80d6-aa6d38d8300f",
+        "clientTurnId": null,
+        "rootTurnId": "01a2cc8f-7d35-75a2-80d6-aa6d38d8300f",
+        "items": [
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "msg_07c7d9e12fe26097016b366a6174dc87d1abc3375374355b11",
+            "text": "命令 `touch approved.txt` 执行失败，结果原样如下：\n\n```\nexec_command failed: CreateProcess { message: \"Rejected(\\\"rejected by user\\\")\" }\n```\n\n原因是沙箱为只读，写操作需要提权批准，而该请求被拒绝，所以 `approved.txt` 未被创建。",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "fileEnvironment": null,
+            "startedAtMs": 1798728289876,
+            "completedAtMs": 1798728289884
+          }
+        ],
+        "itemsView": "summary",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798728285,
+        "completedAt": 1798728290,
+        "durationMs": 4639
+      },
+      "approval_params": {
+        "kind": "command",
+        "threadId": "01a2cc8f-768b-7360-95ab-1e6ff946fe4c",
+        "turnId": "01a2cc8f-7d35-75a2-80d6-aa6d38d8300f",
+        "itemId": "call_0cf3873322034217a7f9a391",
+        "startedAtMs": 1798728288197,
+        "environmentId": "local",
+        "reason": "当前沙箱为只读，touch 需要写权限。是否允许在 workspace 中创建 approved.txt？",
+        "command": "/bin/bash -lc 'touch approved.txt'",
+        "cwd": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace",
+        "commandActions": [
+          {
+            "type": "unknown",
+            "command": "touch approved.txt"
+          }
+        ],
+        "proposedExecpolicyAmendment": [
+          "touch",
+          "approved.txt"
+        ],
+        "availableDecisions": [
+          "accept",
+          {
+            "acceptWithExecpolicyAmendment": {
+              "execpolicy_amendment": [
+                "touch",
+                "approved.txt"
+              ]
+            }
+          },
+          "cancel"
+        ]
+      },
+      "turn_accept": {
+        "id": "01a2cc8f-8f59-71a1-8f8f-ddeaaec927ca",
+        "clientTurnId": null,
+        "rootTurnId": "01a2cc8f-8f59-71a1-8f8f-ddeaaec927ca",
+        "items": [
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "msg_07c7d9e12fe26097016b366a6768d087d1a817ceb0f704fe4a",
+            "text": "命令 `touch approved.txt` 执行成功，结果原样如下：\n\n```\nChunk ID: c1c16f\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 0\nOutput:\n```\n\n退出码为 0，无任何输出，`approved.txt` 已创建。",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "fileEnvironment": null,
+            "startedAtMs": 1798728295966,
+            "completedAtMs": 1798728296139
+          }
+        ],
+        "itemsView": "summary",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798728290,
+        "completedAt": 1798728296,
+        "durationMs": 6008
+      },
+      "approvals": [
+        {
+          "method": "item/commandExecution/requestApproval",
+          "params": {
+            "kind": "command",
+            "threadId": "01a2cc8f-768b-7360-95ab-1e6ff946fe4c",
+            "turnId": "01a2cc8f-7d35-75a2-80d6-aa6d38d8300f",
+            "itemId": "call_0cf3873322034217a7f9a391",
+            "startedAtMs": 1798728288197,
+            "environmentId": "local",
+            "reason": "当前沙箱为只读，touch 需要写权限。是否允许在 workspace 中创建 approved.txt？",
+            "command": "/bin/bash -lc 'touch approved.txt'",
+            "cwd": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace",
+            "commandActions": [
+              {
+                "type": "unknown",
+                "command": "touch approved.txt"
+              }
+            ],
+            "proposedExecpolicyAmendment": [
+              "touch",
+              "approved.txt"
+            ],
+            "availableDecisions": [
+              "accept",
+              {
+                "acceptWithExecpolicyAmendment": {
+                  "execpolicy_amendment": [
+                    "touch",
+                    "approved.txt"
+                  ]
+                }
+              },
+              "cancel"
+            ]
+          },
+          "decision": "decline"
+        },
+        {
+          "method": "item/commandExecution/requestApproval",
+          "params": {
+            "kind": "command",
+            "threadId": "01a2cc8f-768b-7360-95ab-1e6ff946fe4c",
+            "turnId": "01a2cc8f-8f59-71a1-8f8f-ddeaaec927ca",
+            "itemId": "call_b1c475a2375b421999bd24d2",
+            "startedAtMs": 1798728293765,
+            "environmentId": "local",
+            "reason": "当前沙箱为只读，touch 需要写权限。是否允许在 workspace 中创建 approved.txt？",
+            "command": "/bin/bash -lc 'touch approved.txt'",
+            "cwd": "/home/vardnox/.local/state/vardnox-dot-probe-20261231/workspace",
+            "commandActions": [
+              {
+                "type": "unknown",
+                "command": "touch approved.txt"
+              }
+            ],
+            "proposedExecpolicyAmendment": [
+              "touch",
+              "approved.txt"
+            ],
+            "availableDecisions": [
+              "accept",
+              {
+                "acceptWithExecpolicyAmendment": {
+                  "execpolicy_amendment": [
+                    "touch",
+                    "approved.txt"
+                  ]
+                }
+              },
+              "cancel"
+            ]
+          },
+          "decision": "accept"
+        }
+      ],
+      "final_text": "命令 `touch approved.txt` 执行成功，结果原样如下：\n\n```\nChunk ID: c1c16f\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 0\nOutput:\n```\n\n退出码为 0，无任何输出，`approved.txt` 已创建。",
+      "passed": true
+    },
+    "provider_error": {
+      "name": "provider_error",
+      "checks": [
+        {
+          "name": "turn failed",
+          "ok": true,
+          "detail": "failed"
+        },
+        {
+          "name": "error surfaced natively",
+          "ok": true,
+          "detail": "{'message': 'unexpected status 401 Unauthorized: Invalid or missing Kado AI API key., url: https://api.kado.so/v1/responses, cf-ray: a72a10bafad5e1fe-AMS, request id: 70c1fb9b-959a-4ace-aafa-c759bbb09a6f', 'codexErrorInfo': {'httpConnectionFailed': {'httpStatusCode': 401}}, 'additionalDetails': None, 'misalignment': None}"
+        }
+      ],
+      "elapsed_s": 2.4,
+      "turn": {
+        "id": "01a2cc8f-ac1a-7ea0-8128-d3f4f12c2943",
+        "clientTurnId": null,
+        "rootTurnId": "01a2cc8f-ac1a-7ea0-8128-d3f4f12c2943",
+        "items": [],
+        "itemsView": "notLoaded",
+        "status": "failed",
+        "error": {
+          "message": "unexpected status 401 Unauthorized: Invalid or missing Kado AI API key., url: https://api.kado.so/v1/responses, cf-ray: a72a10bafad5e1fe-AMS, request id: 70c1fb9b-959a-4ace-aafa-c759bbb09a6f",
+          "codexErrorInfo": {
+            "httpConnectionFailed": {
+              "httpStatusCode": 401
+            }
+          },
+          "additionalDetails": null,
+          "misalignment": null
+        },
+        "startedAt": 1798728297,
+        "completedAt": 1798728298,
+        "durationMs": 1023
+      },
+      "error_notifications": [
+        {
+          "method": "error",
+          "params": {
+            "error": {
+              "message": "unexpected status 401 Unauthorized: Invalid or missing Kado AI API key., url: https://api.kado.so/v1/responses, cf-ray: a72a10bafad5e1fe-AMS, request id: 70c1fb9b-959a-4ace-aafa-c759bbb09a6f",
+              "codexErrorInfo": {
+                "httpConnectionFailed": {
+                  "httpStatusCode": 401
+                }
+              },
+              "additionalDetails": null,
+              "misalignment": null
+            },
+            "willRetry": false,
+            "threadId": "01a2cc8f-a708-7b80-9ca9-e2686c154c10",
+            "turnId": "01a2cc8f-ac1a-7ea0-8128-d3f4f12c2943"
+          },
+          "emittedAtMs": 1798728298522
+        }
+      ],
+      "turn_error": {
+        "message": "unexpected status 401 Unauthorized: Invalid or missing Kado AI API key., url: https://api.kado.so/v1/responses, cf-ray: a72a10bafad5e1fe-AMS, request id: 70c1fb9b-959a-4ace-aafa-c759bbb09a6f",
+        "codexErrorInfo": {
+          "httpConnectionFailed": {
+            "httpStatusCode": 401
+          }
+        },
+        "additionalDetails": null,
+        "misalignment": null
+      },
+      "rate_limits_read": {
+        "rpc_error": {
+          "code": -32600,
+          "message": "codex account authentication required to read rate limits"
+        }
+      },
+      "passed": true
+    },
+    "mcp": {
+      "name": "mcp",
+      "checks": [
+        {
+          "name": "turn completed",
+          "ok": true,
+          "detail": "completed"
+        },
+        {
+          "name": "mcpToolCall item present",
+          "ok": true,
+          "detail": "['agentMessage']"
+        },
+        {
+          "name": "tool result returned to model",
+          "ok": true,
+          "detail": "PROBE-ECHO:MCP-79B69B"
+        },
+        {
+          "name": "mcp server actually invoked",
+          "ok": true,
+          "detail": "{\"name\": \"probe_echo\", \"text\": \"MCP-79B69B\"}\n"
+        }
+      ],
+      "elapsed_s": 8.75,
+      "token": "MCP-79B69B",
+      "turn": {
+        "id": "01a2cc8f-bb82-7741-a57a-5ef66facd9a5",
+        "clientTurnId": null,
+        "rootTurnId": "01a2cc8f-bb82-7741-a57a-5ef66facd9a5",
+        "items": [
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "msg_05f778ebd6a42600016b366a73428487d19f9ba148338ee090",
+            "text": "PROBE-ECHO:MCP-79B69B",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "fileEnvironment": null,
+            "startedAtMs": 1798728307252,
+            "completedAtMs": 1798728307252
+          }
+        ],
+        "itemsView": "summary",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798728301,
+        "completedAt": 1798728307,
+        "durationMs": 5839
+      },
+      "mcp_items": [
+        {
+          "type": "mcpToolCall",
+          "id": "call_d0329a65c1d74c89a4a70f04",
+          "server": "vardnox_probe",
+          "environmentId": null,
+          "tool": "probe_echo",
+          "status": "completed",
+          "arguments": {
+            "text": "MCP-79B69B"
+          },
+          "appContext": null,
+          "mcpAppUi": null,
+          "pluginId": null,
+          "readOnlyHint": null,
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "PROBE-ECHO:MCP-79B69B"
+              }
+            ],
+            "structuredContent": null,
+            "_meta": null
+          },
+          "error": null,
+          "durationMs": 0,
+          "startedAtMs": 1798728304976,
+          "completedAtMs": 1798728304977
+        }
+      ],
+      "final_text": "PROBE-ECHO:MCP-79B69B",
+      "mcp_server_log": "{\"name\": \"probe_echo\", \"text\": \"MCP-79B69B\"}\n",
+      "passed": true
+    },
+    "exec_compare": {
+      "name": "exec_compare",
+      "checks": [
+        {
+          "name": "exec path completed",
+          "ok": true,
+          "detail": "0"
+        },
+        {
+          "name": "exec returns final message only",
+          "ok": true,
+          "detail": "EXEC-OK"
+        }
+      ],
+      "elapsed_s": 41.95,
+      "exit_code": 0,
+      "last_message": "EXEC-OK",
+      "stdout_tail": "EXEC-OK\n",
+      "stderr_tail": "is enabled.\nwarning: `[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.\nwarning: Model metadata for `kado` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\ncodex\nEXEC-OK\ntokens used\n5,398\n",
+      "exec_resume_help_has_session_id": true,
+      "exec_help_has_json": true,
+      "exec_json_exit": 0,
+      "exec_json_event_types": [
+        "thread.started",
+        "item.completed",
+        "item.completed",
+        "item.completed",
+        "turn.started",
+        "item.completed",
+        "turn.completed"
+      ],
+      "exec_json_has_thread_id": true,
+      "protocol_note": "exec exposes one final message per process; no thread/turn ids, steer, interrupt or approval channel",
+      "passed": true
+    }
+  },
+  "codex_version": "codex-cli 0.180.0"
+}

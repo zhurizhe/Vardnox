@@ -11,14 +11,10 @@ from pathlib import Path
 
 from ..home import ensure_private_home, initialize
 from . import service
-from .browser import load_browser_config
 from .governance import compose, current_timeout, execution_timeout, read_config
 from .schedule import initial_due, normalize_cron, validate_every
-from .models import ModelConfigError, check_models, load_models_config
 from .policy import load_policy
-from .scheduler import report_events, work
 from .state import State
-from .supervisor import HarnessLoader
 
 
 def _init_report(home: Path, info: dict) -> str:
@@ -52,6 +48,7 @@ def _init_report(home: Path, info: dict) -> str:
     else:
         lines.append("Execution is disabled by default; review config.toml before enabling it.")
     try:
+        from .browser import load_browser_config
         browser = load_browser_config(config)
     except ValueError:
         lines.append("Browser: invalid [browser] configuration; run `vardnox check`.")
@@ -63,11 +60,16 @@ def _init_report(home: Path, info: dict) -> str:
     return "\n".join(lines)
 
 
-def cli(load_harness: HarnessLoader, argv=None) -> None:
+def cli(load_harness, argv=None) -> None:
     parser = argparse.ArgumentParser(prog="vardnox")
     parser.add_argument("--home", type=Path, default=os.getenv("VARDNOX_HOME", "~/.vardnox"))
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="create missing user files and detect the local harness")
+    init.add_argument("--dot", action="store_true", help="create a new isolated Dot home")
+    ask = commands.add_parser("ask", help="send verbatim input to the Dot session in this home")
+    ask.add_argument("text")
+    ask.add_argument("--scope", default="main")
+    ask.add_argument("--execute", action="store_true", required=True)
     init.add_argument("--harness-executable", metavar="PATH",
                       help="absolute path or command on PATH for the Codex CLI; new config only")
     commands.add_parser("check", help="check the configured CLI without sending a task")
@@ -154,6 +156,7 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
     for action in ("pause", "resume", "remove"):
         rule_actions.add_parser(action).add_argument("id", type=int)
     worker = commands.add_parser("work", help="run the foreground worker")
+    worker.add_argument("--role", choices=("chat", "research"), help="Dot role (default both)")
     worker.add_argument("--execute", action="store_true", required=True,
                         help="allow real harness calls, which can consume quota")
     worker.add_argument("--once", action="store_true", help="process at most one due task")
@@ -174,12 +177,23 @@ def cli(load_harness: HarnessLoader, argv=None) -> None:
         return
     home = args.home.expanduser().resolve()
     if args.command == "init":
+        if args.dot or ((home / "config.toml").is_file() and read_config(home).get("dot", {}).get("enabled")):
+            from ..dot.worker import init_home
+            return init_home(home, args.harness_executable)
         info = initialize(home, harness_executable=args.harness_executable)
         print(_init_report(home, info))
         return
     if not (home / "config.toml").is_file():
         parser.error("Run init first")
     ensure_private_home(home)
+    from ..dot import enabled
+    if enabled(read_config(home)):
+        from ..dot.worker import command
+        return command(home, args, app_token, bot_token)
+    if args.command == "ask" or getattr(args, "role", None):
+        raise ValueError("Requires a Dot home")
+    from .models import check_models, load_models_config
+    from .scheduler import report_events, work
     if args.command == "slack":
         from ..slack import run
         run(home, args.slack_command, app_token, bot_token)

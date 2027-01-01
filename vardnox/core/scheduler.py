@@ -5,7 +5,6 @@ import json
 import os
 import sqlite3
 import sys
-import threading
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -18,40 +17,6 @@ from .governance import bound_timeout, execution_timeout, read_config
 from .policy import load_policy
 from .state import State
 from .supervisor import HarnessLoader, execute
-
-
-class _Heartbeat:
-    """Independent heartbeat so a long model call does not look stale."""
-
-    def __init__(self, home: Path, generation: str, interval: float = 5.0, *, database=None, role="worker"):
-        self.path = database or home / "tasks/state.sqlite3"
-        self.role = role
-        self.generation = generation
-        self.interval = interval
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self._run, daemon=True,
-                                       name="vardnox-heartbeat")
-
-    def start(self) -> None:
-        self.thread.start()
-
-    def _run(self) -> None:
-        while not self.stop.wait(self.interval):
-            try:
-                db = sqlite3.connect(self.path, timeout=2.0, isolation_level=None)
-                try:
-                    now = time.time()
-                    db.execute("""UPDATE service_status SET heartbeat=?,updated=?
-                        WHERE role=? AND generation=? AND state='running'""",
-                               (now, now, self.role, self.generation))
-                finally:
-                    db.close()
-            except sqlite3.Error:
-                pass
-
-    def close(self) -> None:
-        self.stop.set()
-        self.thread.join(timeout=0.5)
 
 
 def report_events(state, after):
@@ -72,7 +37,7 @@ def work(home: Path, state: State, load_harness: HarnessLoader, *, once: bool) -
         generation = service_state.new_generation()
         with state.write_transaction():
             service_state.record(state.db, state.worker_role, generation, pid=os.getpid())
-        pulse = _Heartbeat(home, generation, database=state.database, role=state.worker_role)
+        pulse = service_state.Heartbeat(home, generation, database=state.database, role=state.worker_role)
         pulse.start()
         try:
             _work_loop(home, state, load_harness, once=once, generation=generation,

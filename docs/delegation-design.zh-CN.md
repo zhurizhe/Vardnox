@@ -1,5 +1,7 @@
 # 通用自主执行与任务委派 · 技术设计
 
+> **历史规格 · P0–P3。** 保留用于复核旧实现和验收记录。下一阶段请读 [Dot 技术设计与代码取舍](dot-design.zh-CN.md)，新方案尚未开发。
+
 2026-12-30 · 待实现。[产品需求](delegation-product.zh-CN.md) · [验收用例](delegation-tests.zh-CN.md) · [开发计划](delegation-plan.zh-CN.md) · [既有架构](architecture.zh-CN.md)
 
 ## 现状与改动位置

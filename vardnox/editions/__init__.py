@@ -3,11 +3,13 @@
 import os
 import shutil
 
-from ..core.browser import Browser, load_browser_config
-from ..core.supervisor import Harness
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..core.supervisor import Harness
 
 
-def load_harness(config: dict) -> Harness:
+def load_harness(config: dict) -> "Harness":
     # Pre-configuration homes had no [harness] table and always used Codex.
     spec = config.get("harness", {"name": "codex"})
     if not isinstance(spec, dict) or spec.keys() - {"name", "executable"}:
@@ -25,6 +27,7 @@ def load_harness(config: dict) -> Harness:
         raise ValueError(f"Harness executable missing or not executable: {command}")
 
     from .codex import Codex
+    from ..core.browser import Browser, load_browser_config
     from ..core.isolation import load_isolation_config
 
     return Codex(os.path.abspath(path), Browser(load_browser_config(config)),

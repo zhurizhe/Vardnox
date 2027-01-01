@@ -1,5 +1,7 @@
 # 通用自主执行与任务委派 · 开发前验收用例
 
+> **历史规格 · P0–P3。** 保留用于复核旧实现和验收记录。下一阶段请读 [Dot 测试用例](dot-tests.zh-CN.md)，新方案尚未开发。
+
 2026-12-30 · 离线自动化用例已执行，结果与未验证环境见[验证记录](delegation-validation.zh-CN.md)。对应[产品需求](delegation-product.zh-CN.md)、[技术设计](delegation-design.zh-CN.md)和[开发计划](delegation-plan.zh-CN.md)。旧版[90 组用例](next-development-test-cases.zh-CN.md)按受影响范围复用。下表每行是一组，列举的分支分别运行、分别记结果。编号前缀不表示严重程度。
 
 ## 怎么验

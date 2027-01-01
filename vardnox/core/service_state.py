@@ -7,6 +7,8 @@ conflicting evidence is reported as unknown instead of pretending to be fresh.
 """
 
 import sqlite3
+import threading
+from pathlib import Path
 import time
 import uuid
 
@@ -152,3 +154,37 @@ def worker_snapshot(db, now: float | None = None, *, role=None) -> dict:
 
 def bridge_snapshot(db, now: float | None = None) -> dict:
     return snapshot(db, "bridge", now)
+
+
+class Heartbeat:
+    """Independent heartbeat so a long model call does not look stale."""
+
+    def __init__(self, home: Path, generation: str, interval: float = 5.0, *, database=None, role="worker"):
+        self.path = database or home / "tasks/state.sqlite3"
+        self.role = role
+        self.generation = generation
+        self.interval = interval
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True,
+                                       name="vardnox-heartbeat")
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def _run(self) -> None:
+        while not self.stop.wait(self.interval):
+            try:
+                db = sqlite3.connect(self.path, timeout=2.0, isolation_level=None)
+                try:
+                    now = time.time()
+                    db.execute("""UPDATE service_status SET heartbeat=?,updated=?
+                        WHERE role=? AND generation=? AND state='running'""",
+                               (now, now, self.role, self.generation))
+                finally:
+                    db.close()
+            except sqlite3.Error:
+                pass
+
+    def close(self) -> None:
+        self.stop.set()
+        self.thread.join(timeout=0.5)

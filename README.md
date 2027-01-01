@@ -1,5 +1,7 @@
 # Vardnox
 
+> **Dot candidate · opt-in edition, not deployed to production.** [Dot product requirements](docs/dot-product.zh-CN.md) · [Harness integration and code changes](docs/dot-design.zh-CN.md) · [Acceptance tests](docs/dot-tests.zh-CN.md) · [Development plan](docs/dot-plan.zh-CN.md) · [Final candidate acceptance](docs/dot-acceptance-2027-01-01.zh-CN.md). The usage instructions below cover the existing implementation.
+
 A lightweight, always-on personal AI system.
 
 **Early scaffold.** One instance runs one configured harness. Vardnox owns

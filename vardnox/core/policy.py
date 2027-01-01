@@ -127,8 +127,13 @@ class Policy:
             self.event(now, "instance_paused", "consecutive_failures",
                        task_id=row["last_failure_task_id"], count=row["failure_count"], limit_value=threshold)
         role_clause, role_args = self.role_clause()
+        # Dot keeps legacy schedules as immutable history. Only mapped Dot
+        # schedules participate in its failure gate; v7 behavior is unchanged.
+        mapped = (" AND id IN (SELECT schedule_id FROM dot_schedule_meta)"
+                  if self.db.execute("PRAGMA user_version").fetchone()[0] == 8 else "")
         rules = self.execute("""SELECT id,failure_count,last_failure_task_id FROM schedules
-            WHERE failure_count>=? AND auto_pause_reason IS NULL""" + role_clause, (threshold, *role_args)).fetchall()
+            WHERE failure_count>=? AND auto_pause_reason IS NULL""" + role_clause + mapped,
+            (threshold, *role_args)).fetchall()
         for rule in rules:
             self.execute("""UPDATE schedules SET enabled=0,auto_pause_reason='consecutive_failures',
                 auto_pause_task_id=last_failure_task_id WHERE id=?""", (rule["id"],))
