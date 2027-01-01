@@ -19,6 +19,45 @@ def utc(value):
 
 
 class DotScheduleTests(unittest.TestCase):
+    def test_notify_only_preserves_due_backlog_and_future_start(self):
+        for day in ('01', '05'):
+            with self.subTest(day=day):
+                self.new_request()
+                rule = self.create(start_after=utc(f'2030-01-{day}T00:00'))
+                due = utc(f'2030-01-{day}T01:00')
+                now = utc('2030-01-01T01:00:01')
+                with patch.object(operations.time, 'time', return_value=now):
+                    result = self.call('vardnox_schedule_update', dict(id=rule['id'], version=1,
+                        action='modify', changes={'notify':'always'}), 'notify')
+                self.assertEqual(result['after']['next_due'], due)
+                ids = operations.materialize(self.home, self.state, now)
+                self.assertEqual(len(ids), 1 if day == '01' else 0)
+                if ids:
+                    self.assertEqual(operations.task_record(self.state.db, ids[0])['notify'], 'always')
+                self.assertEqual(operations.materialize(self.home, self.state, now), [])
+
+    def test_moved_queued_window_leaves_both_intervening_runs_available(self):
+        from vardnox.dot import background
+        self.config.write_text('timeout_seconds = 30\n' + self.config.read_text())
+        rule = self.create(start_after=utc('2030-01-01T00:00'))
+        first, = operations.materialize(self.home, self.state, utc('2030-01-01T01:00'))
+        self.call('vardnox_schedule_exception', dict(id=rule['id'], version=1, action='move',
+            original_due=rule['next_due'], local_time='2030-01-03T11:00'), 'move')
+        seen = []
+        for when in ('02T01:00', '03T01:00', '03T03:00', '04T01:00'):
+            now = utc('2030-01-' + when)
+            with patch.object(operations.time, 'time', return_value=now):
+                def run():
+                    return background.process_one(self.home, self.state, executors={'harness': lambda ctx: 'ok'})
+                ident = run()
+                self.assertIsNotNone(ident, when)
+                seen.append(ident)
+                self.assertEqual(operations.task_record(self.state.db, ident)['due'], now)
+                self.assertIsNone(run())
+        self.assertEqual(len(set(seen)), 4)
+        self.assertEqual(seen[2], first)
+        self.assertEqual(self.state.db.execute("SELECT count(*) FROM dot_schedule_windows WHERE status='succeeded'").fetchone()[0], 4)
+
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         initialize(self.home)

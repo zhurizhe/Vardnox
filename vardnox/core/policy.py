@@ -137,6 +137,9 @@ class Policy:
         for rule in rules:
             self.execute("""UPDATE schedules SET enabled=0,auto_pause_reason='consecutive_failures',
                 auto_pause_task_id=last_failure_task_id WHERE id=?""", (rule["id"],))
+            if mapped:
+                self.execute("""UPDATE dot_schedule_meta SET status='paused',version=version+1
+                    WHERE schedule_id=? AND status='active'""", (rule["id"],))
             self.event(now, "schedule_paused", "consecutive_failures", schedule_id=rule["id"],
                        task_id=rule["last_failure_task_id"], count=rule["failure_count"], limit_value=threshold)
         day = utc_day(now)

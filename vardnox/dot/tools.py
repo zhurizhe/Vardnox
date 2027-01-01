@@ -20,7 +20,7 @@ class Toolbox:
             "vardnox_schedules": ("Read visible schedules with source-qualified IDs", self.schedules),
             "vardnox_runs": ("Read visible runs and their authoritative status", self.runs),
             "vardnox_deliveries": ("Read visible delivery outcomes, without sending", self.deliveries),
-            "vardnox_receipts": ("Read committed operation receipts in the current visible scope", self.receipts),
+            "vardnox_receipts": ("Read committed task and schedule receipts in the current visible scope", self.receipts),
         }
 
     def specs(self):
@@ -121,8 +121,11 @@ class Toolbox:
 
     def receipts(self, ident=None):
         import json
+        # Memory receipts include historical values and evidence. Only the
+        # permission-checked memory tool may serve those, even for an exact ID.
         rows = self.state.db.execute("""SELECT p.id,p.receipt FROM dot_operations p JOIN dot_inbox i ON i.id=p.inbox_id
-            WHERE i.owner=? AND i.scope=? ORDER BY p.id DESC""", (self.owner, self.scope))
+            WHERE i.owner=? AND i.scope=? AND p.name!='vardnox_memory_change'
+            ORDER BY p.id DESC""", (self.owner, self.scope))
         return {"receipts": [json.loads(row["receipt"]) for row in rows
                              if ident is None or row["id"] == ident][:20]}
 

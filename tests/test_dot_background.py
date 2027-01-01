@@ -25,6 +25,89 @@ from vardnox.home import initialize
 
 
 class BackgroundTests(unittest.TestCase):
+    def test_deferred_claim_restart_preserves_regular_queue_and_cancellation(self):
+        now = 1893456000
+        with patch.object(time, 'time', return_value=now):
+            rule = self.operation('vardnox_schedule_create', dict(task='periodic', spec='* * * * *',
+                kind='cron', timezone='UTC', start_after=now-60))
+            first, = operations.materialize(self.home, self.state, now)
+            self.operation('vardnox_schedule_exception', dict(id=rule['id'], version=1,
+                original_due=now, action='move', local_time='2030-01-01T00:01:00'))
+        with patch.object(time, 'time', return_value=now+60):
+            regular, = operations.materialize(self.home, self.state, now+60)
+            claimed, _ = background._claim(self.home, self.state, read_config(self.home))
+            self.assertEqual(claimed['id'], first)
+            background.recover(self.home, self.state)
+            self.assertEqual(self.job(regular)['status'], 'queued')
+            self.update(first, 'cancel')
+            self.update(first, 'cancel')
+            self.assertEqual(self.job(first)['status'], 'cancelled')
+            self.assertEqual(self.process(), regular)
+            self.assertIsNone(self.process())
+
+    def test_cancelled_claim_recovery_releases_next_schedule_window(self):
+        now = 1893456000
+        with patch.object(time, 'time', return_value=now):
+            self.operation('vardnox_schedule_create', dict(task='periodic', spec='* * * * *',
+                kind='cron', timezone='UTC', start_after=now-60))
+            ident, = operations.materialize(self.home, self.state, now)
+            background._claim(self.home, self.state, read_config(self.home))
+            self.update(ident, 'cancel')
+            background.recover(self.home, self.state)
+            background.recover(self.home, self.state)
+            self.assertEqual(self.job(ident)['status'], 'cancelled')
+            self.assertEqual(sum('cancelled' in d['payload'] for d in self.deliveries(ident)), 1)
+            self.assertIsNone(self.process())
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.state.db.execute('SELECT status FROM dot_schedule_windows').fetchone()[0], 'cancelled')
+        with patch.object(time, 'time', return_value=now+60):
+            next_id = self.process()
+            self.assertIsNotNone(next_id)
+            self.assertNotEqual(ident, next_id)
+            self.assertEqual(self.job(next_id)['status'], 'succeeded')
+            self.assertIsNone(self.process())
+
+    def test_authorised_resume_after_failure_restores_actual_future_work(self):
+        self.config.write_text(self.text.replace('[policy]', '[policy]\nfailure_threshold = 1'))
+        now = 1893456000
+        with patch.object(time, 'time', return_value=now):
+            rule = self.operation('vardnox_schedule_create', dict(task='periodic', spec='* * * * *',
+                kind='cron', timezone='UTC', start_after=now-60))
+            with patch.object(background.native, 'open_server', side_effect=NativeError('quota')):
+                failed = background.process_one(self.home, self.state)
+            self.assertEqual(self.job(failed)['status'], 'failed')
+        with patch.object(time, 'time', return_value=now+121):
+            with self.state.write_transaction():
+                self.state.policy.resume(time.time())
+            self.assertIsNone(self.process())
+            paused = operations.schedule_record(self.state.db, rule['id'])
+            self.assertEqual(paused['status'], 'paused')
+            self.assertGreater(paused['version'], rule['version'])
+            with self.assertRaisesRegex(ValueError, 'version_conflict'):
+                self.operation('vardnox_schedule_update', dict(id=rule['id'], version=rule['version'], action='resume'))
+            active = self.operation('vardnox_schedule_update', dict(id=rule['id'], version=paused['version'], action='resume'))
+            self.assertEqual((active['status'], active['enabled'], active['next_due']), ('active', 1, now+180))
+            self.assertEqual((active['auto_pause_reason'], active['failure_count']), (None, 0))
+            self.assertIsNone(self.process())
+        with patch.object(time, 'time', return_value=now+180):
+            self.assertEqual(self.job(self.process())['status'], 'succeeded')
+            self.assertIsNone(self.process())
+
+    def test_legacy_auto_pause_requires_explicit_resume_and_keeps_global_gate(self):
+        rule = self.operation('vardnox_schedule_create', dict(task='old v8', spec='* * * * *',
+            kind='cron', timezone='UTC'))
+        self.state.db.execute("""UPDATE schedules SET enabled=0,auto_pause_reason='consecutive_failures',
+            failure_count=3 WHERE id=?""", (rule['id'],))
+        self.state.db.execute("UPDATE policy_state SET pause_reason='consecutive_failures'")
+        edited = self.operation('vardnox_schedule_update', dict(id=rule['id'], version=1,
+            action='modify', changes={'notify':'none'}))
+        self.assertEqual((edited['status'], edited['enabled']), ('paused', 0))
+        self.assertIsNotNone(edited['auto_pause_reason'])
+        active = self.operation('vardnox_schedule_update', dict(id=rule['id'], version=2, action='resume'))
+        self.assertIsNone(active['auto_pause_reason'])
+        self.assertIn('consecutive_failures', self.state.policy.reasons(time.time()))
+        self.assertEqual(operations.materialize(self.home, self.state, active['next_due']), [])
+
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         initialize(self.home)

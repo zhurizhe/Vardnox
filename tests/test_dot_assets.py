@@ -19,6 +19,32 @@ from vardnox.home import initialize
 
 
 class AssetTests(unittest.TestCase):
+    def test_general_receipts_never_replay_memory_even_after_revocation(self):
+        marker = 'withdrawn-private-731'
+        self.change(marker)
+        receipt = self.state.db.execute('SELECT id FROM dot_operations').fetchone()[0]
+        ident, writer = self.request('撤回饮料记忆')
+        writer.dispatch('vardnox_memory_change', dict(key='drink', version=1,
+                        action='withdraw', evidence='撤回饮料记忆'), 'withdraw')
+        task = writer.dispatch('vardnox_task_submit', {'task': 'public sample'}, 'task')
+        self.state.db.execute("UPDATE dot_inbox SET status='completed' WHERE id=?", (ident,))
+        for granted in (True, False):
+            with self.subTest(memory=granted):
+                if not granted:
+                    self.config.write_text(self.text.replace('"memory", ', ''))
+                state = State(self.home)
+                self.addCleanup(state.db.close)
+                reader = Toolbox(self.home, state, self.owner, 'main')
+                self.assertEqual(reader.dispatch('vardnox_receipts', {}, 'list')['receipts'], [task])
+                self.assertEqual(reader.dispatch('vardnox_receipts', {'id': receipt}, 'id')['receipts'], [])
+                if granted:
+                    self.assertEqual(reader.dispatch('vardnox_memory_query', {}, 'active')['memory'], [])
+                    history = reader.dispatch('vardnox_memory_query', {'key': 'drink', 'history': True}, 'h')
+                    self.assertEqual(history['memory'][-1]['value'], marker)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'permission_changed'):
+                        reader.dispatch('vardnox_memory_query', {'key': 'drink', 'history': True}, 'h')
+
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         initialize(self.home)

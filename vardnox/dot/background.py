@@ -28,17 +28,41 @@ def _permitted(home, config, job, source):
             and permission in operations.permissions(config))
 
 
+def _release_unstarted(home, state, ident):
+    """Under the writer lock, honour a cancellation committed after claim."""
+    job = operations.task_record(state.db, ident)
+    if job['cancel_requested']:
+        now = time.time()
+        state.db.execute("UPDATE tasks SET status='cancelled',finished=? WHERE id=?", (now, ident))
+        state.db.execute("UPDATE dot_schedule_windows SET status='cancelled' WHERE task_id=?", (ident,))
+        state.db.execute("UPDATE dot_job_runs SET stage='finished',closed=1 WHERE task_id=?", (ident,))
+        source = _source(state, ident)
+        if source is not None and job['notify'] != 'none' and store.authorised(home, source['owner']):
+            delivery = store.deliver(state, source, f"dot-job:{ident}:terminal",
+                f"任务 #{ident} · cancelled\n已取消，未启动执行。", full=False, task_id=ident, now=now)
+            state.db.execute('UPDATE dot_job_runs SET delivery_id=? WHERE task_id=?', (delivery, ident))
+        return
+    # A moved window can coexist with the regular queued task. Keep it
+    # independent on recovery or if chat consumed the last model attempt.
+    moved = state.db.execute("""SELECT 1 FROM dot_schedule_exceptions
+        WHERE schedule_id=? AND original_due=? AND action='move'""",
+        (job['schedule_id'], job['schedule_window'])).fetchone()
+    state.db.execute("UPDATE tasks SET status=?,started=NULL WHERE id=?",
+                     ('deferred' if moved else 'queued', ident))
+    state.db.execute('DELETE FROM dot_job_runs WHERE task_id=?', (ident,))
+    state.db.execute("UPDATE dot_schedule_windows SET status='queued' WHERE task_id=?", (ident,))
+
+
 def recover(home, state):
     """Only a provably uninvoked claim can return to the queue."""
     with state.write_transaction():
-        rows = state.db.execute("""SELECT t.id,r.stage,r.attempt_id FROM tasks t
+        rows = state.db.execute("""SELECT t.id,t.status,r.stage,r.attempt_id FROM tasks t
             JOIN dot_task_meta m ON m.task_id=t.id LEFT JOIN dot_job_runs r ON r.task_id=t.id
-            WHERE t.status='running' AND t.queue_role='research'""").fetchall()
+            WHERE t.queue_role='research' AND (t.status='running' OR
+                (t.status='queued' AND m.cancel_requested=1 AND r.task_id IS NULL))""").fetchall()
         for row in rows:
-            if row['stage'] == 'claimed' and not row['attempt_id']:
-                state.db.execute("UPDATE tasks SET status='queued',started=NULL WHERE id=?", (row['id'],))
-                state.db.execute('DELETE FROM dot_job_runs WHERE task_id=?', (row['id'],))
-                state.db.execute("UPDATE dot_schedule_windows SET status='queued' WHERE task_id=?", (row['id'],))
+            if row['status'] == 'queued' or (row['stage'] == 'claimed' and not row['attempt_id']):
+                _release_unstarted(home, state, row['id'])
                 continue
             now = time.time()
             state.db.execute("UPDATE tasks SET status='needs_review',error_code='restart',finished=? WHERE id=?", (now, row['id']))
@@ -191,7 +215,7 @@ def _claim(home, state, config):
             return None
         used = policy.used(utc_day(now)) + Policy(state.db, 'chat').used(utc_day(now))
         for row in state.db.execute("""SELECT t.id FROM tasks t JOIN dot_task_meta m ON m.task_id=t.id
-            LEFT JOIN schedules s ON s.id=t.schedule_id WHERE t.status='queued' AND t.due<=?
+            LEFT JOIN schedules s ON s.id=t.schedule_id WHERE t.status IN ('queued','deferred') AND t.due<=?
             AND t.queue_role='research' AND m.cancel_requested=0 AND s.auto_pause_reason IS NULL
             ORDER BY t.due,t.id""", (now,)).fetchall():
             job, source = operations.task_record(state.db, row['id']), _source(state, row['id'])
@@ -275,9 +299,7 @@ def process_one(home, state, *, generation=None, stop=None, executors=None):
             with state.write_transaction():
                 run = state.db.execute('SELECT stage,attempt_id FROM dot_job_runs WHERE task_id=?', (job['id'],)).fetchone()
                 if run['stage'] == 'claimed' and run['attempt_id'] is None:
-                    state.db.execute("UPDATE tasks SET status='queued',started=NULL WHERE id=?", (job['id'],))
-                    state.db.execute('DELETE FROM dot_job_runs WHERE task_id=?', (job['id'],))
-                    state.db.execute("UPDATE dot_schedule_windows SET status='queued' WHERE task_id=?", (job['id'],))
+                    _release_unstarted(home, state, job['id'])
                     if generation:
                         service_state.clear_task(state.db, generation)
                     return None

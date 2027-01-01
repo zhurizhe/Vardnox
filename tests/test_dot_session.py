@@ -296,6 +296,33 @@ class NativeSessionTests(unittest.TestCase):
     row = DotTests.row
     confirm = DotTests.confirm
 
+    def test_revoked_memory_absent_from_native_receipt_requests(self):
+        from test_dot_native import loopback
+        endpoint = loopback(self, self.home / "fixture-profile")
+        endpoint.tool = 'vardnox_receipts'
+        config = DOT.replace('executable = "codex"', 'executable = ' + json.dumps(os.environ['VARDNOX_TEST_CODEX']))
+        config = config.replace('127.0.0.1:9999', f'127.0.0.1:{endpoint.server_port}')
+        self.config_path.write_text(config.replace('[dot]', '[dot]\npermissions=["memory"]'))
+        marker = 'private-' + os.urandom(12).hex()
+        for version, action, evidence in [(0, 'set', marker), (1, 'withdraw', 'withdraw')]:
+            ident = self.intake(evidence)
+            self.state.db.execute("UPDATE dot_inbox SET status='running' WHERE id=?", (ident,))
+            box = Toolbox(self.home, self.state, self.owner, 'main', inbox_id=ident, branch=1)
+            args = dict(key='sample', version=version, action=action, evidence=evidence)
+            if not version:
+                args['value'] = marker
+            box.dispatch('vardnox_memory_change', args, 'write')
+            self.state.db.execute("UPDATE dot_inbox SET status='completed' WHERE id=?", (ident,))
+        self.config_path.write_text(config)
+        self.intake('新对话')
+        ident = self.intake('查询操作回执')
+        with patch.dict(os.environ, {'VARDNOX_DOT_KEY': 'synthetic-loopback-only'}):
+            session.process_one(self.home, self.state)
+        self.assertEqual(self.row(ident)['status'], 'completed')
+        self.assertEqual(len(endpoint.requests), 2)
+        self.assertIn('receipts', str(endpoint.requests[-1]['input'][-1]))
+        self.assertFalse(any(marker in json.dumps(r) for r in endpoint.requests))
+
     def test_native_session_tool_resume_and_isolation(self):
         from test_dot_native import loopback
         endpoint = loopback(self, self.home / "fixture-profile")

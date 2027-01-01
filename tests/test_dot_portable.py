@@ -19,6 +19,21 @@ from vardnox.home import initialize
 
 
 class PortableTests(unittest.TestCase):
+    def test_migrated_sending_history_is_untouched_by_slack_startup(self):
+        from vardnox import slack
+        state, _, _ = self.legacy()
+        state.db.execute("UPDATE deliveries SET state='sending'")
+        portable.transfer(self.source, self.destination, mode='migrate')
+        target = State(self.destination)
+        self.addCleanup(target.db.close)
+        before = dict(target.db.execute('SELECT * FROM deliveries').fetchone())
+        store.local_input(self.destination, target, '状态')
+        target.db.execute("UPDATE deliveries SET state='sending' WHERE category='dot'")
+        slack._prepare(target)
+        slack._prepare(target)
+        self.assertEqual(dict(target.db.execute('SELECT * FROM deliveries WHERE id=?', (before['id'],)).fetchone()), before)
+        self.assertEqual(target.db.execute("SELECT state FROM deliveries WHERE category='dot'").fetchone()[0], 'unconfirmed')
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.source = self.root / 'source'

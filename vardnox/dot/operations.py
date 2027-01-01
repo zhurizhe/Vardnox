@@ -100,7 +100,13 @@ def schedule_record(db, ident):
     row = db.execute('''SELECT s.*,m.version,m.timezone,m.fold,m.status,m.notify,
         m.execution_mode,m.script_version,m.catch_up,m.origin_inbox,m.result_digest,m.coalesced_through,m.allow_scripts,m.on_exception,m.asset_refs
         FROM schedules s JOIN dot_schedule_meta m ON m.schedule_id=s.id WHERE s.id=?''', (ident,)).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    record = dict(row)
+    # Earlier v8 homes can have a policy pause with stale active metadata.
+    if record['auto_pause_reason'] and record['status'] == 'active':
+        record['status'] = 'paused'
+    return record
 
 
 class Operations:
@@ -202,7 +208,7 @@ class Operations:
         before = self.current('task', args)
         ident = before['id']
         changed = False
-        if before['status'] in ('queued', 'awaiting_approval', 'running'):
+        if before['status'] in ('queued', 'deferred', 'awaiting_approval', 'running'):
             if args['action'] == 'supplement':
                 if not args.get('text'):
                     raise ValueError('supplement_requires_text')
@@ -212,6 +218,7 @@ class Operations:
                 self.db.execute('UPDATE dot_task_meta SET cancel_requested=1,version=version+1 WHERE task_id=?', (ident,))
                 if before['status'] != 'running':
                     self.db.execute("UPDATE tasks SET status='cancelled',finished=? WHERE id=?", (now, ident))
+                    self.db.execute("UPDATE dot_schedule_windows SET status='cancelled' WHERE task_id=?", (ident,))
                     self.db.execute("UPDATE approvals SET status='cancelled',decided_at=? WHERE task_id=? AND status IN ('pending','approved')", (now, ident))
                 changed = True
         return dict(before=before, after=task_record(self.db, ident), changed=changed)
@@ -235,7 +242,7 @@ class Operations:
         return dict(before=None, after=schedule_record(self.db, ident), changed=True)
 
     def affected(self, ident, now):
-        rows = self.db.execute("SELECT id,status,due FROM tasks WHERE schedule_id=? AND status IN ('queued','running','awaiting_approval') ORDER BY id", (ident,)).fetchall()
+        rows = self.db.execute("SELECT id,status,due FROM tasks WHERE schedule_id=? AND status IN ('queued','deferred','running','awaiting_approval') ORDER BY id", (ident,)).fetchall()
         queued, claimed = [], []
         for row in rows:
             if row['status'] == 'running':
@@ -255,6 +262,7 @@ class Operations:
             raise ValueError('schedule_ended')
         fields = {key: before[key] for key in RULE_FIELDS}
         due, status = before['next_due'], before['status']
+        calendar_changed = False
         if action == 'modify':
             changes = args.get('changes')
             if not changes:
@@ -264,9 +272,15 @@ class Operations:
                 from .assets import validate_refs
                 refs = validate_refs(self.home, self.state, request['owner'], request['scope'], changes['asset_refs'])
                 fields['asset_refs'] = json.dumps(refs, sort_keys=True)
-            fields['spec'], due = calendar.validate(fields['kind'], fields['spec'], fields['timezone'], now, fields['fold'])
-            if fields['kind'] == 'once' and due <= now:
-                raise ValueError('once_time_not_future')
+            # next_due also records a future start or an unprocessed window.
+            # Non-calendar edits must not re-anchor it to the edit time.
+            if any(fields[k] != before[k] for k in ('kind', 'spec', 'timezone', 'fold')):
+                fields['spec'], candidate = calendar.validate(fields['kind'], fields['spec'], fields['timezone'], now, fields['fold'])
+                calendar_changed = any(fields[k] != before[k] for k in ('kind', 'spec', 'timezone', 'fold'))
+                if calendar_changed:
+                    due = candidate
+                    if fields['kind'] == 'once' and due <= now:
+                        raise ValueError('once_time_not_future')
         elif args.get('changes'):
             raise ValueError('changes_only_for_modify')
         elif action == 'pause':
@@ -287,10 +301,12 @@ class Operations:
         if changed:
             # Clear pending exceptions only when the underlying calendar changes;
             # cancelled/paused schedules cannot generate their earlier overrides.
-            calendar_changed = any(fields[k] != before[k] for k in ('kind', 'spec', 'timezone', 'fold'))
             if calendar_changed:
                 self.db.execute('DELETE FROM dot_schedule_exceptions WHERE schedule_id=?', (before['id'],))
             if action == 'resume':
+                if before['auto_pause_reason']:
+                    self.db.execute('''UPDATE schedules SET failure_count=0,last_failure_task_id=NULL,
+                        auto_pause_reason=NULL,auto_pause_task_id=NULL WHERE id=?''', (before['id'],))
                 expired = self.db.execute('''SELECT e.* FROM dot_schedule_exceptions e
                     LEFT JOIN dot_schedule_windows w ON w.schedule_id=e.schedule_id AND w.original_due=e.original_due
                     WHERE e.schedule_id=? AND w.original_due IS NULL AND
@@ -302,7 +318,7 @@ class Operations:
                 queued, claimed = self.affected(before['id'], now)
             elif fields['notify'] != before['notify']:
                 self.db.execute('''UPDATE dot_task_meta SET notify=?,version=version+1
-                    WHERE task_id IN (SELECT id FROM tasks WHERE schedule_id=? AND status='queued')''', (fields['notify'], before['id']))
+                    WHERE task_id IN (SELECT id FROM tasks WHERE schedule_id=? AND status IN ('queued','deferred'))''', (fields['notify'], before['id']))
             self.db.execute('''UPDATE schedules SET task=?,kind=?,spec=?,next_due=?,enabled=?,last_error=NULL
                 WHERE id=?''', (fields['task'], fields['kind'], fields['spec'], due, int(status == 'active'), before['id']))
             self.db.execute('''UPDATE dot_schedule_meta SET version=version+1,timezone=?,fold=?,notify=?,status=?,
@@ -321,7 +337,7 @@ class Operations:
         window = self.db.execute('SELECT w.*,t.status AS task_status FROM dot_schedule_windows w LEFT JOIN tasks t ON t.id=w.task_id WHERE w.schedule_id=? AND w.original_due=?', (before['id'], original)).fetchone()
         if window and window['task_id'] is None:
             raise ValueError('window_already_passed')
-        if window and window['task_status'] not in ('queued', None):
+        if window and window['task_status'] not in ('queued', 'deferred', None):
             raise ValueError('already_claimed')
         if window and window['task_id'] and self.db.execute('SELECT count(*) FROM dot_schedule_windows WHERE task_id=?', (window['task_id'],)).fetchone()[0] > 1:
             raise ValueError('coalesced_window_requires_review')
@@ -345,10 +361,10 @@ class Operations:
             self.db.execute('UPDATE dot_schedule_meta SET version=version+1 WHERE schedule_id=?', (before['id'],))
             if window and window['task_id']:
                 if args['action'] == 'skip':
-                    self.db.execute("UPDATE tasks SET status='cancelled',finished=? WHERE id=? AND status='queued'", (now, window['task_id']))
+                    self.db.execute("UPDATE tasks SET status='cancelled',finished=? WHERE id=? AND status IN ('queued','deferred')", (now, window['task_id']))
                     self.db.execute("UPDATE dot_schedule_windows SET status='skipped' WHERE schedule_id=? AND original_due=?", (before['id'], original))
                 else:
-                    self.db.execute("UPDATE tasks SET due=? WHERE id=? AND status='queued'", (due, window['task_id']))
+                    self.db.execute("UPDATE tasks SET due=?,status='deferred' WHERE id=? AND status IN ('queued','deferred')", (due, window['task_id']))
                     self.db.execute("UPDATE dot_schedule_windows SET due=? WHERE schedule_id=? AND original_due=?", (due, before['id'], original))
                 self.db.execute('UPDATE dot_task_meta SET version=version+1 WHERE task_id=?', (window['task_id'],))
                 queued.append(dict(self.db.execute('SELECT id,status,due FROM tasks WHERE id=?', (window['task_id'],)).fetchone()))
@@ -420,14 +436,14 @@ def materialize(home, state, now):
                 if exception and exception['action'] == 'skip':
                     status, task_id = 'skipped', None
                 else:
-                    queued = state.db.execute("SELECT id FROM tasks WHERE schedule_id=? AND status='queued'", (rule['id'],)).fetchone()
+                    # The shared index permits one queued task per schedule.
+                    # Park moved tasks separately, retaining their ID, due time
+                    # and supplements. Also handle moves made by older v8 builds.
+                    queued = state.db.execute("SELECT id,due FROM tasks WHERE schedule_id=? AND status='queued'", (rule['id'],)).fetchone()
+                    if queued and queued['due'] > now:
+                        state.db.execute("UPDATE tasks SET status='deferred' WHERE id=?", (queued['id'],))
+                        queued = None
                     if queued:
-                        # A future moved window must not swallow a regular window
-                        # that is ready now. Defer this original until the queued
-                        # task is claimed, retaining its cursor or exception.
-                        queued_due = state.db.execute('SELECT due FROM tasks WHERE id=?', (queued[0],)).fetchone()[0]
-                        if queued_due > now and due <= now:
-                            continue
                         task_id, status = queued[0], 'coalesced'
                     else:
                         task_id = state.db.execute("INSERT INTO tasks(task,due,schedule_id,queue_role) VALUES(?,?,?,'research')", (rule['task'], due, rule['id'])).lastrowid
