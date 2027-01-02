@@ -7,6 +7,7 @@ of {ref, owner, path}, where path is relative to data/; it is never model-writte
 SQLite memory history is authoritative; no credential or home-tree export occurs.
 """
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -100,6 +101,35 @@ def _decode(data):
         return value
     except (ValueError, UnicodeError, RecursionError):
         raise ValueError('invalid_asset_json') from None
+
+
+def snapshot_freshness(data):
+    """Compute age at read time for a producer-declared freshness contract.
+
+    The JSON timestamp and maximum age are source claims, not proof of origin.
+    No freshness declaration changes access or other permissions.
+    """
+    value = _decode(data)
+    if not isinstance(value, dict) or 'max_age_seconds' not in value:
+        return None
+    now = time.time()
+    result = {'status': 'invalid',
+              'read_at_utc': datetime.fromtimestamp(now, timezone.utc).isoformat(),
+              'age_seconds': None}
+    limit = value['max_age_seconds']
+    observed = value.get('observed_utc')
+    if type(limit) is not int or limit <= 0 or not isinstance(observed, str):
+        return result
+    try:
+        timestamp = datetime.fromisoformat(observed)
+        if timestamp.tzinfo is None:
+            return result
+        age = now - timestamp.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return result
+    result.update(age_seconds=age, max_age_seconds=limit,
+                  status='invalid' if age < 0 else 'stale' if age > limit else 'fresh')
+    return result
 
 
 def _data_records(home, owner):
@@ -209,12 +239,16 @@ class Assets:
             return {'refs': sorted(_data_records(self.home, self.owner))}
         if name == 'vardnox_data_read':
             data = read_data(self.home, self.owner, args['ref'])
-            return {'ref': args['ref'], 'content': data.decode('utf-8'), 'sha256': hashlib.sha256(data).hexdigest()}
+            result = {'ref': args['ref'], 'content': data.decode('utf-8'), 'sha256': hashlib.sha256(data).hexdigest()}
+            freshness = snapshot_freshness(data)
+            if freshness is not None:
+                result['snapshot_freshness'] = freshness
+            return result
         if name == 'vardnox_memory_query':
             if args.get('history') and not args.get('key'):
                 raise ValueError('history_requires_key')
-            with self.state.write_transaction():
-                return query_memory(self.state, self.owner, self.scope, args.get('key'), history=args.get('history', False))
+            # Read-only query; safe on a restricted (query_only) research connection.
+            return query_memory(self.state, self.owner, self.scope, args.get('key'), history=args.get('history', False))
         return self.change(args, call_id)
 
     def change(self, args, call_id):

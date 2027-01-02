@@ -21,7 +21,7 @@ import time
 
 from ..core.governance import execution_timeout, read_config
 from ..editions.app_server import NativeError, stop_group
-from . import native, operations, store
+from . import executors, native, operations, store
 
 
 MAX_INPUT = 128 * 1024
@@ -246,6 +246,8 @@ class Scripts:
         self.inbox = source['id'] if context else box.inbox_id
         self.source = f'task:{self.task_id}' if context else f'inbox:{self.inbox}'
         self.config = context.config if context else read_config(self.home)
+        self.manager = context.manager if context else None
+        self.run = context.run if context else None
 
     def check(self, *, readonly=False):
         try:
@@ -307,35 +309,49 @@ class Scripts:
         content = dict(owner=self.owner, scope=self.scope, task_id=self.task_id,
                        name=args['name'], description=args['description'], code=args['code'], input=value, data_ref=args.get('data_ref'))
         version = _digest(_json(content))
-        with self.state.write_transaction():
+        row_values = dict(version=version, owner=self.owner, scope=self.scope, task_id=self.task_id,
+                          origin_inbox=self.inbox, name=args['name'], description=args['description'],
+                          code=args['code'], input=value, data_ref=args.get('data_ref'),
+                          digest=version, created=time.time())
+        if self.ctx is not None and self.run is not None:
             self.check()
-            self.state.db.execute('''INSERT OR IGNORE INTO dot_script_versions
-                (version,owner,scope,task_id,origin_inbox,name,description,code,input,data_ref,digest,created)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
-                (version, self.owner, self.scope, self.task_id, self.inbox, args['name'], args['description'], args['code'], value, args.get('data_ref'), version, time.time()))
-            row = self.visible(version)
-        return dict(version=version, validated=bool(row['validated_run']))
+            stored = self.manager.script_save(self.ctx, row_values)
+        else:
+            with self.state.write_transaction():
+                self.check()
+                self.state.db.execute('''INSERT OR IGNORE INTO dot_script_versions
+                    (version,owner,scope,task_id,origin_inbox,name,description,code,input,data_ref,digest,created)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    (version, self.owner, self.scope, self.task_id, self.inbox, args['name'], args['description'], args['code'], value, args.get('data_ref'), version, time.time()))
+            stored = self.visible(version)
+        return dict(version=version, validated=bool(stored['validated_run']))
 
     def execute(self, args, call_id, *, testing=False):
         self.check()
         row = self.visible(args['version'], tested=not testing)
         digest = _digest(_json(dict(args, testing=testing)))
-        with self.state.write_transaction():
-            self.check()
-            old = self.state.db.execute('SELECT * FROM dot_script_runs WHERE source=? AND call_id=?', (self.source, call_id)).fetchone()
-            if old:
-                if old['digest'] != digest:
-                    raise ValueError('call_id_conflict')
-                if old['status'] == 'running':
-                    raise NativeError('needs_review')
-                return json.loads(old['receipt'])
+        self.check()
+        old = self.state.db.execute('SELECT * FROM dot_script_runs WHERE source=? AND call_id=?', (self.source, call_id)).fetchone()
+        if old:
+            if old['digest'] != digest:
+                raise ValueError('call_id_conflict')
+            if old['status'] == 'running':
+                raise NativeError('needs_review')
+            return json.loads(old['receipt'])
         data = _input(read_data(self.home, self.owner, row['data_ref']) if row['data_ref'] else row['input'].encode())
-        with self.state.write_transaction():
-            self.check()
-            self.visible(row['version'], tested=not testing)
-            ident = self.state.db.execute('''INSERT INTO dot_script_runs
-                (version,owner,scope,task_id,source,call_id,digest,input_digest,testing,created)
-                VALUES(?,?,?,?,?,?,?,?,?,?)''', (row['version'], self.owner, self.scope, self.task_id, self.source, call_id, digest, _digest(data), int(testing), time.time())).lastrowid
+        self.check()
+        self.visible(row['version'], tested=not testing)
+        values = (row['version'], self.owner, self.scope, self.task_id, self.source, call_id,
+                  digest, _digest(data), int(testing), time.time())
+        if self.ctx is not None and self.run is not None:
+            ident = self.manager.script_run_insert(self.ctx, values)
+        else:
+            with self.state.write_transaction():
+                self.check()
+                self.visible(row['version'], tested=not testing)
+                ident = self.state.db.execute('''INSERT INTO dot_script_runs
+                    (version,owner,scope,task_id,source,call_id,digest,input_digest,testing,created)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)''', values).lastrowid
         was_closed = self.ctx.closed if self.ctx else True
         process_closed = True
         def closed(value):
@@ -348,22 +364,43 @@ class Scripts:
                 else:
                     self.ctx.scripts_closed = True
         timeout = min(30, execution_timeout(self.config))
-        try:
-            receipt = launch(self.home, ident, row, data, self.check, timeout, closed)
-        except (OSError, NativeError) as exc:
-            receipt = dict(run_id=ident, version=row['version'], input_digest=_digest(data), status='failed',
-                           error=exc.code if isinstance(exc, NativeError) else 'isolation_unavailable',
-                           closed=process_closed, returncode=None,
-                           stdout='', stderr='', artifacts={}, observed_at=time.time())
+        if self.ctx is not None and self.run is not None and executors.enabled(self.config):
+            try:
+                receipt = executors.run_script(self.home, self.config, ident, row, data, timeout, self.check)
+            except (OSError, NativeError) as exc:
+                receipt = dict(run_id=ident, version=row['version'], input_digest=_digest(data), status='failed',
+                               error=exc.code if isinstance(exc, NativeError) else 'isolation_unavailable',
+                               closed=False, returncode=None, stdout='', stderr='', artifacts={},
+                               observed_at=time.time())
+            closed(receipt.get('closed', True))
+        else:
+            try:
+                receipt = launch(self.home, ident, row, data, self.check, timeout, closed)
+            except (OSError, NativeError) as exc:
+                receipt = dict(run_id=ident, version=row['version'], input_digest=_digest(data), status='failed',
+                               error=exc.code if isinstance(exc, NativeError) else 'isolation_unavailable',
+                               closed=process_closed, returncode=None,
+                               stdout='', stderr='', artifacts={}, observed_at=time.time())
         if testing and receipt['status'] == 'succeeded' and 'expected_stdout' in args and receipt['stdout'] != args['expected_stdout']:
             receipt.update(status='failed', error='assertion_failed')
-        with self.state.write_transaction():
-            self.state.db.execute('UPDATE dot_script_runs SET status=?,receipt=? WHERE id=?', (receipt['status'], _json(receipt), ident))
+        if self.ctx is not None and self.run is not None:
+            try:
+                self.manager.script_run_finish(self.ctx, ident, receipt['status'], _json(receipt))
+            except Exception:
+                if not receipt.get('closed', True):
+                    raise NativeError('needs_review') from None
+                raise
+        else:
+            with self.state.write_transaction():
+                self.state.db.execute('UPDATE dot_script_runs SET status=?,receipt=? WHERE id=?', (receipt['status'], _json(receipt), ident))
         self.check()
         if testing and receipt['status'] == 'succeeded':
-            with self.state.write_transaction():
-                self.check()
-                self.state.db.execute('UPDATE dot_script_versions SET validated_run=? WHERE version=?', (ident, row['version']))
+            if self.ctx is not None and self.run is not None:
+                self.manager.script_validate(self.ctx, ident, row['version'])
+            else:
+                with self.state.write_transaction():
+                    self.check()
+                    self.state.db.execute('UPDATE dot_script_versions SET validated_run=? WHERE version=?', (ident, row['version']))
         if not receipt['closed']:
             raise NativeError('needs_review')
         if receipt['error'] in ('permission_changed', 'cancelled', 'worker_stopped', 'interrupted'):

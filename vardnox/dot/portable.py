@@ -143,7 +143,7 @@ def _backup(database, output):
 
 def _readonly(db, table, where='1'):
     for event in ('UPDATE', 'DELETE'):
-        db.execute(f'CREATE TRIGGER {_quoted("portable_" + table + "_" + event.lower())} '
+        db.execute(f'CREATE TRIGGER IF NOT EXISTS {_quoted("portable_" + table + "_" + event.lower())} '
                    f'BEFORE {event} ON {_quoted(table)} WHEN {where} '
                    "BEGIN SELECT RAISE(ABORT,'Imported history is read-only'); END")
 
@@ -261,8 +261,8 @@ def transfer(source, destination, *, mode):
             src.row_factory = sqlite3.Row
             try:
                 version = src.execute('PRAGMA user_version').fetchone()[0]
-                if version != (7 if mode == 'migrate' else 8):
-                    raise ValueError('Expected schema v7 for migrate or v8 for copy')
+                if (mode == 'migrate' and version != 7) or (mode == 'copy' and version not in (8, 9)):
+                    raise ValueError('Expected schema v7 for migrate or v8/v9 for copy')
                 manifest = dict(mode=mode, source_schema=version, source=str(source),
                                 execution_enabled=False, source_inventory=_inventory(src),
                                 warnings=['Native sessions and credentials are not portable.',
@@ -292,7 +292,15 @@ def transfer(source, destination, *, mode):
                         manifest['warnings'].append('Legacy records are read-only history; no old schedule or approval grants execution.')
                         migrated_inventory = _inventory(state.db)
                         for table, item in manifest['source_inventory'].items():
-                            if table != 'queue_mode' and migrated_inventory[table] != item:
+                            if table == 'queue_mode' or migrated_inventory[table] == item:
+                                continue
+                            # Schema upgrades may append nullable columns; legacy
+                            # records must still match on every original column.
+                            source_columns = [r[1] for r in src.execute('PRAGMA table_info(' + _quoted(table) + ')')]
+                            cols = ','.join(_quoted(c) for c in source_columns)
+                            rows = sorted(_json(list(r)) for r in state.db.execute('SELECT ' + cols + ' FROM ' + _quoted(table)))
+                            projected = dict(count=len(rows), sha256=hashlib.sha256(_json(rows).encode()).hexdigest())
+                            if projected != item:
                                 raise ValueError('Migration changed legacy records: ' + table)
                     finally:
                         state.db.close()
@@ -342,8 +350,8 @@ def freeze(home):
     """Preserve new effects and reject all future SQLite writes, never restore v7."""
     home = _home(home)
     with stopped(home) as (database, config, gate):
-        if gate.execute('PRAGMA user_version').fetchone()[0] != 8:
-            raise ValueError('Freeze requires a Dot v8 ledger')
+        if gate.execute('PRAGMA user_version').fetchone()[0] not in (8, 9):
+            raise ValueError('Freeze requires a Dot v8/v9 ledger')
         receipt = dict(mode='frozen', execution_enabled=False,
                        inventory=_inventory(gate),
                        warnings=['Current results, charges and deliveries were retained.',

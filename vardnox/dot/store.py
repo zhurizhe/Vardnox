@@ -88,6 +88,65 @@ def migrate(db):
     db.execute("PRAGMA user_version=8")
 
 
+def migrate_v9(db):
+    """Trusted management layer: leases, run history, effects, grants, job registry."""
+    statements = (
+        "ALTER TABLE dot_task_meta ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'",
+        "ALTER TABLE dot_task_meta ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE dot_task_meta ADD COLUMN paused_from TEXT",
+        "ALTER TABLE dot_schedule_meta ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'",
+        """CREATE TABLE dot_runs(id INTEGER PRIMARY KEY AUTOINCREMENT,
+           task_id INTEGER NOT NULL, attempt_no INTEGER NOT NULL DEFAULT 1,
+           executor TEXT NOT NULL DEFAULT 'harness',
+           lease_gen INTEGER NOT NULL DEFAULT 1, lease_until REAL,
+           status TEXT NOT NULL DEFAULT 'claimed', stage TEXT NOT NULL DEFAULT 'claimed',
+           native_thread TEXT, native_turn TEXT,
+           progress TEXT, progress_at REAL, progress_count INTEGER NOT NULL DEFAULT 0,
+           checkpoint TEXT, supplement_seen INTEGER NOT NULL DEFAULT 0,
+           delivery_id INTEGER, result TEXT, error_code TEXT, claim_actor TEXT,
+           started REAL, finished REAL, closed INTEGER NOT NULL DEFAULT 0,
+           created REAL NOT NULL, updated REAL NOT NULL)""",
+        "CREATE INDEX dot_runs_task ON dot_runs(task_id, id)",
+        """CREATE UNIQUE INDEX dot_runs_active ON dot_runs(task_id)
+           WHERE status IN ('claimed','running','paused')""",
+        "ALTER TABLE dot_job_runs ADD COLUMN run_id INTEGER",
+        "ALTER TABLE call_attempts ADD COLUMN run_id INTEGER",
+        "CREATE INDEX dot_attempts_run ON call_attempts(task_id, run_id)",
+        """CREATE TABLE dot_effects(business_key TEXT PRIMARY KEY,
+           run_id INTEGER, task_id INTEGER, digest TEXT NOT NULL, intent TEXT NOT NULL,
+           status TEXT NOT NULL DEFAULT 'intended', receipt TEXT, error_code TEXT,
+           created REAL NOT NULL, updated REAL NOT NULL)""",
+        """CREATE TABLE dot_grants(id INTEGER PRIMARY KEY AUTOINCREMENT,
+           subject TEXT NOT NULL, kind TEXT NOT NULL, record_id INTEGER NOT NULL,
+           action TEXT NOT NULL, granted REAL NOT NULL, revoked REAL,
+           UNIQUE(subject, kind, record_id, action))""",
+        """CREATE TABLE dot_external_jobs(job_key TEXT PRIMARY KEY,
+           host TEXT NOT NULL, scope TEXT NOT NULL, unit TEXT NOT NULL,
+           unit_kind TEXT NOT NULL CHECK(unit_kind IN ('timer','service')),
+           owner TEXT NOT NULL, actions TEXT NOT NULL DEFAULT '[]',
+           watch_only INTEGER NOT NULL DEFAULT 0, managed_by TEXT NOT NULL DEFAULT 'systemd',
+           version INTEGER NOT NULL DEFAULT 1, registered REAL NOT NULL)""",
+        """CREATE TABLE dot_external_job_state(job_key TEXT PRIMARY KEY,
+           observed REAL, data TEXT, error TEXT)""",
+        """CREATE TABLE dot_external_job_ops(id INTEGER PRIMARY KEY AUTOINCREMENT,
+           job_key TEXT NOT NULL, action TEXT NOT NULL, digest TEXT NOT NULL,
+           request_id INTEGER, state TEXT NOT NULL DEFAULT 'requested', detail TEXT,
+           before TEXT, after TEXT, created REAL NOT NULL, updated REAL NOT NULL)""",
+        """CREATE TABLE dot_source_map(source TEXT NOT NULL, kind TEXT NOT NULL,
+           old_id INTEGER NOT NULL, new_kind TEXT NOT NULL, new_id INTEGER NOT NULL,
+           digest TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'imported',
+           imported REAL NOT NULL, PRIMARY KEY(source, kind, old_id))""",
+        """CREATE TABLE dot_ledger_import(source TEXT NOT NULL, ledger TEXT NOT NULL,
+           day TEXT NOT NULL, used INTEGER NOT NULL, imported REAL NOT NULL,
+           PRIMARY KEY(source, ledger, day))""",
+        """CREATE TABLE dot_read_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,
+           owner TEXT, tool TEXT, detail TEXT, created REAL NOT NULL)""",
+    )
+    for sql in statements:
+        db.execute(sql)
+    db.execute("PRAGMA user_version=9")
+
+
 def owner_key(binding, channel):
     if len(binding) != 4 or not all(isinstance(s, str) and s for s in (*binding, channel)):
         raise ValueError("invalid binding")

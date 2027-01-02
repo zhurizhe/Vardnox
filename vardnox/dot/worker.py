@@ -14,7 +14,7 @@ from ..core.policy import load_policy
 from ..core.state import State
 from ..editions.app_server import NativeError
 from ..home import initialize
-from . import background, native, session, store
+from . import background, executors, management, native, session, store
 from .tools import Toolbox
 
 LOCAL = store.owner_key(("local",) * 4, "local")
@@ -41,6 +41,20 @@ enabled = true
 
 
 @contextmanager
+def _service_tx(home, state):
+    if getattr(state, 'restricted', False):
+        manager = management.Management(home, state)
+        try:
+            with manager.transaction() as db:
+                yield db
+        finally:
+            manager.close()
+    else:
+        with state.write_transaction():
+            yield state.db
+
+
+@contextmanager
 def owned(home, state, role):
     if role not in ("chat", "research") or state.role not in (None, role):
         raise ValueError("Wrong task_queue role")
@@ -51,16 +65,16 @@ def owned(home, state, role):
         except BlockingIOError:
             raise BlockingIOError(f"Another {role} worker is active") from None
         gen = service_state.new_generation()
-        with state.write_transaction():
-            service_state.record(state.db, key, gen, pid=os.getpid())
+        with _service_tx(home, state) as db:
+            service_state.record(db, key, gen, pid=os.getpid())
         pulse = service_state.Heartbeat(home, gen, database=state.database, role=key)
         pulse.start()
         try:
             yield gen
         finally:
             pulse.close()
-            with state.write_transaction():
-                service_state.mark_stopped(state.db, key, gen)
+            with _service_tx(home, state) as db:
+                service_state.mark_stopped(db, key, gen)
 
 
 def recover_chat(home, state):
@@ -92,13 +106,27 @@ def work(home, state, *, once, role=None):
     """One home runs two independent slots; split homes keep their pinned role."""
     role = role or state.role
     stop = threading.Event()
+    config = read_config(home)
+    server = None
+    if executors.enabled(config):
+        if role is not None:
+            raise ValueError('Isolated executors require the trusted worker without --role')
+        server = executors.start_server(home, config)
+    try:
+        return _work(home, state, once, role, stop)
+    finally:
+        if server is not None:
+            executors.stop_server(home, server)
+
+
+def _work(home, state, once, role, stop):
     if role is not None:
         return _work_role(home, state, role, once, stop)
     failures = []
 
     def research():
         try:
-            other = State(home)
+            other = State(home, restricted=True)
             with closing(other.db):
                 _work_role(home, other, 'research', once, stop)
         except BaseException as exc:
@@ -172,9 +200,10 @@ def command(home, args, app_token, bot_token):
         print(f"Dot route configured ({route['model']}, {route['billing']}). No provider call made.")
         return
     read_only = cmd in ("status", "health", "slack")
-    state = State(home, migrate=not read_only)
+    state = State(home, migrate=not read_only,
+                  restricted=(cmd == "work" and args.role == "research"))
     with closing(state.db):
-        if state.db.execute("PRAGMA user_version").fetchone()[0] != 8:
+        if state.db.execute("PRAGMA user_version").fetchone()[0] != 9:
             raise ValueError("Initialize a Dot home first or migrate a stopped copy.")
         if cmd == "work":
             return work(home, state, once=args.once, role=args.role)

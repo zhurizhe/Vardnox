@@ -31,7 +31,14 @@ def cli(_load_harness=None, argv=None):
     work.add_argument("--once", action="store_true")
     for p in (ask, work):
         p.add_argument("--execute", action="store_true", required=True)
+    executor = commands.add_parser("exec")
+    executor.add_argument("--role", choices=["chat", "research"], required=True)
+    executor.add_argument("--socket", required=True)
+    executor.add_argument("--state-dir", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.command == "exec":
+        from . import executors
+        return executors.executor_main(args.role, args.socket, args.state_dir.expanduser().resolve())
     home = args.home.expanduser().resolve()
     if args.command == "init":
         return worker.init_home(home, args.harness_executable)

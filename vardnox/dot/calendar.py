@@ -22,6 +22,39 @@ def number(value):
     return float(value)
 
 
+def local_iso(stamp, timezone):
+    return datetime.fromtimestamp(number(stamp), zone(timezone)).replace(tzinfo=None).isoformat()
+
+
+def resolve_window(rule, local_value, fold=None):
+    """Resolve a local wall-clock string to an existing original window epoch."""
+    if not isinstance(local_value, str) or not local_value:
+        raise ValueError('local_due_requires_local_ISO')
+    tz = zone(rule['timezone'])
+    try:
+        local = datetime.fromisoformat(local_value)
+    except (ValueError, TypeError):
+        raise ValueError('invalid_local_due') from None
+    if local.tzinfo is not None:
+        raise ValueError('local_due_requires_naive_ISO')
+    candidates = []
+    for candidate_fold in (0, 1):
+        candidate = local.replace(tzinfo=tz, fold=candidate_fold)
+        stamp = candidate.timestamp()
+        if datetime.fromtimestamp(stamp, tz).replace(tzinfo=None) == local:
+            candidates.append((candidate_fold, stamp))
+    if not candidates:
+        raise ValueError('not_original_window')
+    order = sorted(candidates, key=lambda item: (item[0] != (fold if fold is not None else rule['fold'] or 0), item[0]))
+    for _, stamp in order:
+        try:
+            if is_window(rule, stamp):
+                return stamp
+        except ValueError:
+            continue
+    raise ValueError('not_original_window')
+
+
 def local_stamp(value, timezone, fold=None):
     tz = zone(timezone)
     if fold is not None and (type(fold) is not int or fold not in (0, 1)):

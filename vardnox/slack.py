@@ -125,7 +125,7 @@ def _prepare(state: State) -> None:
         if name not in browser_columns:
             state.db.execute(f"ALTER TABLE browser_tasks ADD COLUMN {name} {declaration}")
     # Only called under the bridge lock. A previous sender died mid-request.
-    if state.db.execute("PRAGMA user_version").fetchone()[0] == 8:
+    if state.db.execute("PRAGMA user_version").fetchone()[0] >= 8:
         # Only recover sends owned by this bridge. Migrated v7 deliveries
         # are immutable evidence, including sends with an unknown outcome.
         state.db.execute("""UPDATE deliveries SET state='unconfirmed',updated=?

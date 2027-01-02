@@ -1,12 +1,49 @@
 """Small dynamic-tool registry. Identity is supplied by intake, never tool arguments."""
 
+import json
 import os
 import shutil
 import time
 
 from ..core.governance import read_config
 from ..core.policy import Policy, load_policy, utc_day
-from . import assets, operations, scripts, store
+from . import access, assets, operations, scripts, store
+
+
+INT = {'type': 'integer', 'minimum': 1}
+STR = {'type': 'string', 'maxLength': 200}
+
+READ_PROPERTIES = {
+    'id': INT, 'cursor': INT, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 50},
+    'status': STR, 'keyword': STR, 'source': STR, 'kind': STR,
+    'task_id': INT, 'state': STR, 'inbox': INT,
+}
+
+
+def _read_schema(fields):
+    return {'type': 'object', 'properties': {k: READ_PROPERTIES[k] for k in fields},
+            'additionalProperties': False}
+
+
+def _clean_args(args, fields):
+    if not isinstance(args, dict) or args.keys() - set(fields):
+        raise ValueError('invalid_arguments')
+    for key, value in args.items():
+        spec = READ_PROPERTIES[key]
+        if spec['type'] == 'integer':
+            if type(value) is not int or value < 1 or value > spec.get('maximum', 10 ** 9):
+                raise ValueError('invalid_arguments')
+        elif not isinstance(value, str) or not value or len(value) > spec['maxLength']:
+            raise ValueError('invalid_arguments')
+    return args
+
+
+def _page(rows, cursor, limit):
+    if cursor is not None:
+        rows = [row for row in rows if row['id'] < cursor]
+    page = rows[:limit]
+    next_cursor = page[-1]['id'] if len(rows) > limit else None
+    return page, next_cursor
 
 
 class Toolbox:
@@ -14,21 +51,32 @@ class Toolbox:
         self.home, self.state, self.owner, self.scope = home, state, owner, scope
         self.inbox_id, self.branch = inbox_id, branch
         self.permissions = operations.permissions(read_config(home))
+        self.read_fields = {
+            "vardnox_status": (),
+            "vardnox_tasks": ('id', 'cursor', 'limit', 'status', 'keyword', 'source'),
+            "vardnox_schedules": ('id', 'cursor', 'limit', 'source', 'status', 'kind', 'keyword'),
+            "vardnox_runs": ('id', 'cursor', 'limit', 'task_id', 'status'),
+            "vardnox_deliveries": ('id', 'cursor', 'limit', 'task_id', 'state'),
+            "vardnox_receipts": ('id', 'cursor', 'limit', 'keyword'),
+            "vardnox_usage": ('task_id', 'inbox'),
+        }
         self.handlers = {
-            "vardnox_status": ("Observe execution, workers and local attempt budget", self.status),
-            "vardnox_tasks": ("Read visible tasks; optionally select an exact task id", self.tasks),
-            "vardnox_schedules": ("Read visible schedules with source-qualified IDs", self.schedules),
-            "vardnox_runs": ("Read visible runs and their authoritative status", self.runs),
+            "vardnox_status": ("Observe execution, workers, role-scoped blockers and local attempt budget", self.status),
+            "vardnox_tasks": ("Read all authorised tasks with pagination; id selects one exact task in the full authorised set with runs, deliveries and usage", self.tasks),
+            "vardnox_schedules": ("Read all authorised schedules and legacy rules with pagination and source-qualified IDs", self.schedules),
+            "vardnox_runs": ("Read per-claim runs with lease, progress, result and errors", self.runs),
             "vardnox_deliveries": ("Read visible delivery outcomes, without sending", self.deliveries),
-            "vardnox_receipts": ("Read committed task and schedule receipts in the current visible scope", self.receipts),
+            "vardnox_receipts": ("Read committed task and schedule receipts in the visible scope", self.receipts),
+            "vardnox_usage": ("Read local attempts and upstream usage evidence for an authorised task or inbox; unknown upstream detail is reported as UNKNOWN", self.usage),
         }
 
     def specs(self):
         reads = [dict(type="function", name=name, description=description,
-                     inputSchema={"type": "object", "properties": {
-                         "id": {"type": "integer", "minimum": 1}}, "additionalProperties": False})
+                     inputSchema=_read_schema(self.read_fields[name]))
                 for name, (description, _) in self.handlers.items()]
-        return reads + assets.specs(self.permissions) + (scripts.specs() if 'scripts' in self.permissions else []) + [dict(type="function", name=name, description=description, inputSchema=schema)
+        from . import jobs
+        job_specs = jobs.specs() if 'jobs' in self.permissions else []
+        return reads + assets.specs(self.permissions) + (scripts.specs() if 'scripts' in self.permissions else []) + job_specs + [dict(type="function", name=name, description=description, inputSchema=schema)
                         for name, (permission, description, schema) in operations.TOOLS.items()
                         if permission in self.permissions]
 
@@ -46,17 +94,33 @@ class Toolbox:
             return scripts.Scripts(self).dispatch(name, args, call_id)
         if name in operations.TOOLS:
             return operations.Operations(self).run(name, args, call_id)
-        if (name not in self.handlers or not isinstance(args, dict) or args.keys() - {"id"}
-                or "id" in args and (type(args["id"]) is not int or args["id"] < 1)):
+        from . import jobs
+        if name in jobs.TOOLS:
+            if 'jobs' not in self.permissions:
+                raise ValueError('permission_changed')
+            return jobs.Jobs(self.passes()).dispatch(name, args, call_id)
+        if name not in self.handlers:
             raise ValueError("invalid_arguments")
+        args = _clean_args(args, self.read_fields[name])
+        if 'limit' in self.read_fields[name] and 'limit' not in args:
+            args['limit'] = 20
         # Each read gets a single SQLite snapshot, with no native/model call inside it.
         with self.state.write_transaction():
-            result = self.handlers[name][1](args.get("id"))
+            result = self.handlers[name][1](**args)
+            self.state.db.execute('INSERT INTO dot_read_audit(owner,tool,detail,created) VALUES(?,?,?,?)',
+                                  (self.owner, name, json.dumps(args, sort_keys=True)[:500], time.time()))
         return {"observed_at": time.time(), **result}
 
+    def passes(self):
+        return self
+
+    # ----------------------------------------------------------- visibility
     def visible_tasks(self):
         db = self.state.db
-        ids = {r[0] for r in db.execute("SELECT record_id FROM dot_owners WHERE kind='task' AND owner=? AND scope=?", (self.owner, self.scope))}
+        ids = access.owned_ids(db, 'task', self.owner, self.scope)
+        if access.management_surface(self.owner, self.scope):
+            ids |= access.same_binding_ids(db, 'task', self.owner)
+        ids |= access.granted_ids(db, self.owner, 'task', 'view')
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='slack_messages'").fetchone():
             binding, channel = store.binding_for(self.owner)
             columns = {r[1] for r in db.execute("PRAGMA table_info(slack_messages)")}
@@ -65,78 +129,304 @@ class Toolbox:
                 ids.update(r[0] for r in db.execute("SELECT task_id FROM slack_messages WHERE app_id=? AND team_id=? AND user_id=? AND bot_id=? AND channel=? AND conv_key=?", (*binding, channel, key)))
         return ids
 
+    def _can_read_result(self, kind, ident):
+        return access.can_access(self.state.db, self.owner, self.scope, kind, ident, 'read_result')
+
+    def _metadata_only(self, record, kind):
+        keep = ('id', 'status', 'due', 'source', 'read_only', 'version', 'priority', 'scope')
+        return {k: record[k] for k in keep if k in record} | {'restricted': True}
+
+    # ---------------------------------------------------------------- status
     def status(self, unused=None):
         config = read_config(self.home)
         settings = load_policy(config)
-        policy = Policy(self.state.db)
-        day = utc_day(time.time())
-        used = policy.used(day) + Policy(self.state.db, "chat").used(day)
-        blockers = policy.reasons(time.time())
+        now = time.time()
+        day = utc_day(now)
+        research = Policy(self.state.db, 'research')
+        chat = Policy(self.state.db, 'chat')
+        used = research.used(day) + chat.used(day)
+        blockers = chat.reasons(now)
         if config.get("execution_enabled") is not True:
             blockers.append("execution_disabled")
         if used >= settings.daily_call_limit and "daily_budget" not in blockers:
             blockers.append("daily_budget")
+        research_blockers = research.reasons(now)
         executable = config.get("harness", {}).get("executable", "codex")
         visible = self.visible_tasks()
         workers = [dict(r) for r in self.state.db.execute("SELECT role,state,heartbeat,connection,current_task,task_deadline,progress FROM service_status")]
         for worker in workers:
             if worker['current_task'] not in visible:
-                worker.update(current_task=None, task_deadline=None, progress=None)
+                worker.update(current_task=None, task_deadline=None, progress=None, redacted=True)
         return {"execution_enabled": config.get("execution_enabled") is True,
                 "dot_enabled": store.enabled(config), "local_attempts": used,
                 "daily_call_limit": settings.daily_call_limit,
                 "provider_balance": "UNKNOWN", "blockers": blockers,
+                "research_blockers": research_blockers,
                 "harness_executable_available": isinstance(executable, str) and bool(shutil.which(executable)),
                 "native_credential_configured": bool(os.environ.get("VARDNOX_DOT_KEY")),
                 "workers": workers,
                 "visible_tasks": len(visible)}
 
-    def tasks(self, ident=None):
-        rows = self.state.db.execute("SELECT id,task,status,due,started,finished,error_code,schedule_id,run_id FROM tasks ORDER BY id DESC")
+    # ----------------------------------------------------------------- tasks
+    def tasks(self, id=None, cursor=None, limit=20, status=None, keyword=None, source=None):
+        db = self.state.db
         visible = self.visible_tasks()
-        return {"tasks": [operations.task_record(self.state.db, r["id"]) or {**dict(r), "read_only": True}
-                          for r in rows if r["id"] in visible and (ident is None or ident == r["id"])][:20]}
-
-    def schedules(self, ident=None):
+        if id is not None:
+            if id not in visible:
+                return {"tasks": []}
+            record = self.task_detail(id)
+            return {"tasks": [record] if record else []}
+        rows = db.execute("SELECT id,task,status,due,started,finished,error_code,schedule_id,run_id,queue_role FROM tasks ORDER BY id DESC").fetchall()
         records = []
-        owners = {self.owner}
-        binding, channel = store.binding_for(self.owner)
-        # Main private-message sessions may inspect this same identity's main
-        # schedules from another DM. Native thread scopes stay strictly local;
-        # writes still require the exact original owner and scope.
-        if channel.startswith("D") and self.scope == "main":
-            for row in self.state.db.execute("SELECT DISTINCT owner FROM dot_owners WHERE kind IN ('schedule','rule') AND scope='main'"):
-                candidate, candidate_channel = store.binding_for(row[0])
-                if candidate == binding and candidate_channel.startswith("D"):
-                    owners.add(row[0])
-        for kind, table in (("schedule", "schedules"), ("rule", "delegation_rules")):
-            placeholders = ",".join("?" for _ in owners)
-            rows = self.state.db.execute(f"SELECT r.* FROM {table} r JOIN dot_owners o ON o.record_id=r.id AND o.kind=? WHERE o.owner IN ({placeholders}) AND o.scope=? ORDER BY r.id DESC LIMIT 20", (kind, *sorted(owners), self.scope))
+        for row in rows:
+            if row['id'] not in visible:
+                continue
+            if status is not None and row['status'] != status:
+                continue
+            if keyword is not None and keyword.lower() not in (row['task'] or '').lower():
+                continue
+            if source == 'legacy' and operations.task_record(db, row['id']) is not None:
+                continue
+            if source == 'dot' and operations.task_record(db, row['id']) is None:
+                continue
+            if source not in (None, 'legacy', 'dot'):
+                raise ValueError('invalid_arguments')
+            record = operations.task_record(db, row['id']) or {**dict(row), "read_only": True}
+            if not self._can_read_result('task', row['id']):
+                record = self._metadata_only(record, 'task')
+            records.append(record)
+        page, next_cursor = _page(records, cursor, limit)
+        return {"tasks": page, "next_cursor": next_cursor}
+
+    def task_detail(self, ident):
+        db = self.state.db
+        row = db.execute("SELECT id,task,status,due,started,finished,error_code,schedule_id,run_id,queue_role FROM tasks WHERE id=?", (ident,)).fetchone()
+        if row is None:
+            return None
+        managed = operations.task_record(db, ident)
+        if managed is None:
+            return {**dict(row), "read_only": True}
+        if not self._can_read_result('task', ident):
+            return self._metadata_only(managed, 'task')
+        record = dict(managed)
+        plan_rel = db.execute("SELECT id,goal_id,plan_revision,window_start,window_end,rule_id,status,error_code,created,updated FROM runs WHERE task_id=? ORDER BY id", (ident,)).fetchall()
+        plans = []
+        for run in plan_rel:
+            if run['goal_id'] is None:
+                continue
+            for row_p in db.execute("SELECT id,revision,status,plan,created FROM plans WHERE goal_id=? ORDER BY revision", (run['goal_id'],)):
+                plans.append(dict(row_p, goal_id=run['goal_id']))
+        record['history_runs'] = [dict(r) for r in plan_rel]
+        record['plans'] = plans
+        record['runs'] = [dict(r) for r in db.execute(
+            """SELECT id,task_id,attempt_no,executor,lease_gen,lease_until,status,stage,
+               native_thread,native_turn,progress,progress_at,progress_count,checkpoint,
+               delivery_id,result,error_code,started,finished,closed,created,updated
+               FROM dot_runs WHERE task_id=? ORDER BY id""", (ident,))]
+        record['deliveries'] = [dict(r) for r in db.execute(
+            "SELECT id,state,version,display_kind,remote_ts,reason,created,updated FROM deliveries WHERE task_id=? ORDER BY id", (ident,))]
+        record['usage'] = self._usage_record(task_id=ident)
+        return record
+
+    # ------------------------------------------------------------- schedules
+    def _visible_kinds(self, kind):
+        db = self.state.db
+        ids = access.owned_ids(db, kind, self.owner, self.scope)
+        if access.management_surface(self.owner, self.scope):
+            ids |= access.same_binding_ids(db, kind, self.owner)
+        ids |= access.granted_ids(db, self.owner, kind, 'view')
+        return ids
+
+    def schedules(self, id=None, cursor=None, limit=20, source=None, status=None, kind=None, keyword=None):
+        db = self.state.db
+        records = []
+        for kind_name, table in (("schedule", "schedules"), ("rule", "delegation_rules")):
+            if kind is not None and kind != kind_name:
+                continue
+            if source is not None and source != table:
+                continue
+            ids = self._visible_kinds(kind_name)
+            if id is not None:
+                ids = {id} & ids
+            if not ids:
+                continue
+            # Filter inside SQL after the full authorised set is known: exact IDs
+            # beyond the first page are always reachable.
+            marks = ','.join('?' for _ in ids)
+            rows = db.execute(f"SELECT * FROM {table} WHERE id IN ({marks}) ORDER BY id DESC", tuple(sorted(ids))).fetchall()
             for row in rows:
-                if ident is None or row["id"] == ident:
-                    managed = operations.schedule_record(self.state.db, row["id"]) if kind == "schedule" else None
-                    record = managed or {key: row[key] for key in ("id", "kind", "spec", "enabled", "next_due")}
-                    records.append({**record, "source": table, "read_only": managed is None})
-        return {"schedules": records}
+                if status is not None:
+                    managed_row = operations.schedule_record(db, row['id']) if kind_name == 'schedule' else None
+                    effective = managed_row['status'] if managed_row else ('active' if row['enabled'] else 'paused')
+                    if effective != status:
+                        continue
+                if keyword is not None and keyword.lower() not in (row['task'] or '').lower():
+                    continue
+                managed = operations.schedule_record(db, row['id']) if kind_name == "schedule" else None
+                if managed:
+                    record = dict(managed)
+                    record['next_due_local'] = None
+                    try:
+                        from . import calendar
+                        record['next_due_local'] = calendar.local_iso(managed['next_due'], managed['timezone'])
+                    except Exception:
+                        pass
+                    if id is not None:
+                        record['windows'] = [dict(r) for r in db.execute(
+                            "SELECT original_due,due,schedule_version,task_id,status FROM dot_schedule_windows WHERE schedule_id=? ORDER BY original_due DESC LIMIT 50", (row['id'],))]
+                        record['exceptions'] = [dict(r) for r in db.execute(
+                            "SELECT original_due,action,due FROM dot_schedule_exceptions WHERE schedule_id=? ORDER BY original_due", (row['id'],))]
+                else:
+                    record = {key: row[key] for key in ("id", "kind", "spec", "enabled", "next_due")}
+                    if 'task' in row.keys():
+                        record['task'] = row['task']
+                record['source'] = table
+                record['read_only'] = managed is None
+                if not self._can_read_result(kind_name, row['id']):
+                    record = self._metadata_only(record, kind_name)
+                records.append(record)
+        records.sort(key=lambda r: (r['id'], r['source']), reverse=True)
+        page, next_cursor = _page(records, cursor, limit)
+        return {"schedules": page, "next_cursor": next_cursor}
 
-    def receipts(self, ident=None):
-        import json
-        # Memory receipts include historical values and evidence. Only the
-        # permission-checked memory tool may serve those, even for an exact ID.
-        rows = self.state.db.execute("""SELECT p.id,p.receipt FROM dot_operations p JOIN dot_inbox i ON i.id=p.inbox_id
-            WHERE i.owner=? AND i.scope=? AND p.name!='vardnox_memory_change'
-            ORDER BY p.id DESC""", (self.owner, self.scope))
-        return {"receipts": [json.loads(row["receipt"]) for row in rows
-                             if ident is None or row["id"] == ident][:20]}
-
-    def runs(self, ident=None):
+    # ------------------------------------------------------------------ runs
+    def runs(self, id=None, cursor=None, limit=20, task_id=None, status=None):
+        db = self.state.db
         visible = self.visible_tasks()
-        rows = self.state.db.execute("SELECT id,task_id,status,created,updated,error_code FROM runs ORDER BY id DESC")
-        return {"runs": [dict(r) for r in rows if r["task_id"] in visible and (ident is None or ident == r["id"])][:20]}
+        if task_id is not None:
+            visible = visible & {task_id}
+        records = []
+        for row in db.execute("SELECT * FROM dot_runs ORDER BY id DESC").fetchall():
+            if row['task_id'] not in visible:
+                continue
+            if id is not None and row['id'] != id:
+                continue
+            if status is not None and row['status'] != status:
+                continue
+            record = dict(row)
+            if not self._can_read_result('task', row['task_id']):
+                record.pop('result', None)
+                record.pop('checkpoint', None)
+            record['source'] = 'dot_runs'
+            records.append(record)
+        result = {}
+        page, next_cursor = _page(records, cursor, limit)
+        result['runs'] = page
+        result['next_cursor'] = next_cursor
+        if task_id is not None:
+            result['legacy_runs'] = [dict(r) for r in db.execute(
+                "SELECT id,task_id,status,created,updated,error_code FROM runs WHERE task_id=? ORDER BY id DESC", (task_id,))]
+        return result
 
-    def deliveries(self, ident=None):
+    # ----------------------------------------------------------- deliveries
+    def deliveries(self, id=None, cursor=None, limit=20, task_id=None, state=None):
+        db = self.state.db
         visible = self.visible_tasks()
-        own = {r[0] for r in self.state.db.execute("SELECT delivery_id FROM dot_inbox WHERE owner=? AND scope=?", (self.owner, self.scope))}
-        own.update(r[0] for r in self.state.db.execute("SELECT delivery_id FROM dot_delivery_owners WHERE owner=? AND scope=?", (self.owner, self.scope)))
-        rows = self.state.db.execute("SELECT id,task_id,state,display_kind,remote_ts,created,updated FROM deliveries ORDER BY id DESC")
-        return {"deliveries": [dict(r) for r in rows if (r["task_id"] in visible or r["id"] in own) and (ident is None or ident == r["id"])][:20]}
+        own = {r[0] for r in db.execute("SELECT delivery_id FROM dot_inbox WHERE owner=? AND scope=?", (self.owner, self.scope))}
+        own.update(r[0] for r in db.execute("SELECT delivery_id FROM dot_delivery_owners WHERE owner=? AND scope=?", (self.owner, self.scope)))
+        if access.management_surface(self.owner, self.scope):
+            for row in db.execute("SELECT delivery_id,owner FROM dot_delivery_owners"):
+                try:
+                    if access.binding_of(row['owner']) == access.binding_of(self.owner):
+                        own.add(row['delivery_id'])
+                except ValueError:
+                    continue
+        if task_id is not None:
+            visible = visible & {task_id}
+        records = []
+        for row in db.execute("SELECT id,task_id,state,display_kind,remote_ts,reason,created,updated FROM deliveries ORDER BY id DESC").fetchall():
+            if id is not None and row['id'] != id:
+                continue
+            if state is not None and row['state'] != state:
+                continue
+            if not (row['task_id'] in visible or row['id'] in own):
+                continue
+            records.append(dict(row))
+        page, next_cursor = _page(records, cursor, limit)
+        return {"deliveries": page, "next_cursor": next_cursor}
+
+    # ------------------------------------------------------------- receipts
+    def receipts(self, id=None, cursor=None, limit=20, keyword=None):
+        db = self.state.db
+        rows = db.execute("""SELECT p.id,p.name,p.receipt,p.created,i.owner,i.scope FROM dot_operations p
+            JOIN dot_inbox i ON i.id=p.inbox_id WHERE p.name!='vardnox_memory_change' ORDER BY p.id DESC""").fetchall()
+        binding = access.binding_of(self.owner)
+        records = []
+        for row in rows:
+            if row['owner'] != self.owner or row['scope'] != self.scope:
+                if not access.management_surface(self.owner, self.scope):
+                    continue
+                try:
+                    if access.binding_of(row['owner']) != binding:
+                        continue
+                except ValueError:
+                    continue
+            if id is not None and row['id'] != id:
+                continue
+            if keyword is not None and keyword.lower() not in row['receipt'].lower():
+                continue
+            records.append((row['id'], json.loads(row['receipt'])))
+        if cursor is not None:
+            records = [item for item in records if item[0] < cursor]
+        page = records[:limit]
+        next_cursor = page[-1][0] if len(records) > limit else None
+        return {"receipts": [item[1] for item in page], "next_cursor": next_cursor}
+
+    # ---------------------------------------------------------------- usage
+    def _usage_record(self, *, task_id=None, inbox=None):
+        db = self.state.db
+        now = time.time()
+        result = {'observed_at': now, 'local_attempts': [], 'upstream': 'UNKNOWN',
+                  'reservations': 0, 'provider_balance': 'UNKNOWN', 'balance_sampled_at': None}
+        if task_id is not None:
+            attempts = [dict(r) for r in db.execute(
+                "SELECT id,task_id,run_id,day,charged_at,attempt_no,alias,model,outcome,error_code,finished_at FROM call_attempts WHERE task_id=? ORDER BY id", (task_id,))]
+            result['local_attempts'] = attempts
+            result['reservations'] = len(attempts)
+            job = operations.task_record(db, task_id)
+            record = db.execute("SELECT origin_inbox FROM dot_task_meta WHERE task_id=?", (task_id,)).fetchone()
+            if record is not None:
+                result['origin_inbox'] = record['origin_inbox']
+                result['inbox_attempts'] = [dict(r) for r in db.execute(
+                    "SELECT id,inbox_id,day,charged_at,outcome,error_code,finished_at FROM dot_attempts WHERE inbox_id=? ORDER BY id", (record['origin_inbox'],))]
+            has_transport = False
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transport_requests'").fetchone():
+                rows = [dict(r) for r in db.execute(
+                    """SELECT request_id,provider,model,pool_key,phase,status,error_code,reserved_amount,
+                       settled_amount,currency,response_id,created,updated FROM transport_requests WHERE task_id=? ORDER BY id""", (task_id,))]
+                if rows:
+                    has_transport = True
+                    result['upstream'] = {'source': 'transport_requests', 'requests': len({r['request_id'] for r in rows}),
+                                          'settled_amount': sum(r['settled_amount'] or 0 for r in rows),
+                                          'rows': rows}
+            pure_script = job is not None and job.get('execution_mode') == 'script'
+            if not has_transport:
+                if pure_script and not attempts:
+                    result['upstream'] = {'source': 'none', 'requests': 0, 'reason': 'pure_script_no_model_call'}
+                else:
+                    result['upstream'] = 'UNKNOWN'
+        if inbox is not None:
+            rows = [dict(r) for r in db.execute(
+                "SELECT id,inbox_id,day,charged_at,outcome,error_code,finished_at FROM dot_attempts WHERE inbox_id=? ORDER BY id", (inbox,))]
+            result['local_attempts'] = rows
+            result['reservations'] = len(rows)
+            result['upstream'] = 'UNKNOWN'
+        return result
+
+    def usage(self, task_id=None, inbox=None):
+        db = self.state.db
+        if task_id is None and inbox is None:
+            raise ValueError('invalid_arguments')
+        if task_id is not None:
+            if task_id not in self.visible_tasks() or not self._can_read_result('task', task_id):
+                raise ValueError('object_not_visible')
+        if inbox is not None:
+            row = db.execute("SELECT owner,scope FROM dot_inbox WHERE id=?", (inbox,)).fetchone()
+            if row is None:
+                raise ValueError('object_not_visible')
+            allowed = (row['owner'] == self.owner and row['scope'] == self.scope)
+            if not allowed and access.management_surface(self.owner, self.scope):
+                allowed = access.binding_of(row['owner']) == access.binding_of(self.owner)
+            if not allowed:
+                raise ValueError('object_not_visible')
+        return self._usage_record(task_id=task_id, inbox=inbox)

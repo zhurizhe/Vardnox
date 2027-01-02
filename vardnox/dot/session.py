@@ -6,7 +6,7 @@ import time
 
 from ..core.governance import execution_timeout, read_config
 from ..editions.app_server import NativeError
-from . import assets, budget, native, store
+from . import assets, budget, executors, native, store
 from .tools import Toolbox
 
 
@@ -21,8 +21,8 @@ def failure_report(db, inbox, code):
     effects = {}
     for row in db.execute("SELECT name,receipt FROM dot_operations WHERE inbox_id=? ORDER BY id", (inbox,)):
         receipt = json.loads(row['receipt'])
-        if receipt.get('changed') and 'after' in receipt:
-            after = receipt['after']
+        after = receipt.get('after')
+        if receipt.get('changed') and isinstance(after, dict) and 'id' in after and 'status' in after:
             kind = '排期' if row['name'].startswith('vardnox_schedule_') else '任务'
             effects[f"{kind} #{after['id']}"] = f"{after['status']} (v{after['version']})"
     lines = [f"本轮未完成（{code}）。没有改用旧入口执行。"]
@@ -90,9 +90,14 @@ def process_one(home, state, *, stop=None):
                     return "interrupt" if item["control"] == "interrupt" else ("steer", item["text"][3:])
 
         profile_owner = json.dumps([row["owner"], row["scope"]], separators=(",", ":"))
-        with native.open_server(home, config, "chat", profile_owner) as app:
-            answer = app.turn(row["text"], thread, tools.specs(), instructions, tools.dispatch,
-                              timeout, on_start=started, control=control)
+        if executors.enabled(config):
+            answer = executors.run_turn(home, "chat", config, profile_owner, row["text"], thread,
+                                        tools.specs(), instructions, timeout, tools.dispatch,
+                                        control, started)
+        else:
+            with native.open_server(home, config, "chat", profile_owner) as app:
+                answer = app.turn(row["text"], thread, tools.specs(), instructions, tools.dispatch,
+                                  timeout, on_start=started, control=control)
         # Recheck authority after a turn; a concurrent revocation must not leak its answer.
         if (read_config(home) != config or not store.authorised(home, row["owner"])
                 or assets.instructions(home, state, row['owner'], row['scope'])[1] != tools.asset_token):

@@ -121,7 +121,7 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(state.db.execute('PRAGMA user_version').fetchone()[0], 7)
         target = State(self.destination)
         self.addCleanup(target.db.close)
-        self.assertEqual(target.db.execute('PRAGMA user_version').fetchone()[0], 8)
+        self.assertEqual(target.db.execute('PRAGMA user_version').fetchone()[0], 9)
         self.assertEqual(target.db.execute('SELECT next_due FROM schedules WHERE id=?', (schedule,)).fetchone()[0], 2345)
         self.assertEqual(target.db.execute('SELECT next_due FROM delegation_rules WHERE id=?', (schedule,)).fetchone()[0], 3456)
         self.assertEqual(report['unmapped_schedules'], [dict(kind='schedules', id=schedule), dict(kind='delegation_rules', id=schedule)])

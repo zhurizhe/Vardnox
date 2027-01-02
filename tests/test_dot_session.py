@@ -90,7 +90,7 @@ class DotTests(unittest.TestCase):
         outbox.mark_sent(self.state.db, self.row(ident)["delivery_id"], "200.1", time.time())
 
     def test_schema_is_opt_in_and_existing_requires_explicit_migration(self):
-        self.assertEqual(self.state.db.execute("PRAGMA user_version").fetchone()[0], 8)
+        self.assertEqual(self.state.db.execute("PRAGMA user_version").fetchone()[0], 9)
         other = self.home / "legacy"
         initialize(other)
         old = State(other)
@@ -200,7 +200,7 @@ class DotTests(unittest.TestCase):
         self.intake("two")
         self.process()
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.state.policy.used(utc_day(time.time())), 1)
+        self.assertEqual(Policy(self.state.db, 'chat').used(utc_day(time.time())), 1)
         self.assertEqual(self.row(2)["error"], "policy_blocked")
         # The background reservation observes the same charged day.
         task = self.state.enqueue("background", 0)

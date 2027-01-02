@@ -116,6 +116,10 @@ class Policy:
             if previous[key] != value:
                 self.execute(f"UPDATE policy_state SET {key}=? WHERE id=1", (value,))
                 self.event(now, key + "_changed", "config_changed", count=previous[key], limit_value=value)
+            # Dot v9 shares threshold/limit settings across per-role gates.
+            if (self.role in ("chat", "research")
+                    and self.db.execute("PRAGMA user_version").fetchone()[0] >= 9):
+                self.db.execute(f"UPDATE policy_state SET {key}=? WHERE id=1", (value,))
         self.enforce(now)
 
     def enforce(self, now):
@@ -130,7 +134,7 @@ class Policy:
         # Dot keeps legacy schedules as immutable history. Only mapped Dot
         # schedules participate in its failure gate; v7 behavior is unchanged.
         mapped = (" AND id IN (SELECT schedule_id FROM dot_schedule_meta)"
-                  if self.db.execute("PRAGMA user_version").fetchone()[0] == 8 else "")
+                  if self.db.execute("PRAGMA user_version").fetchone()[0] >= 8 else "")
         rules = self.execute("""SELECT id,failure_count,last_failure_task_id FROM schedules
             WHERE failure_count>=? AND auto_pause_reason IS NULL""" + role_clause + mapped,
             (threshold, *role_args)).fetchall()
@@ -163,8 +167,19 @@ class Policy:
             reasons.append(row["pause_reason"])
         if row["clock_paused"] or row["last_day"] and utc_day(now) < row["last_day"]:
             reasons.append("clock_rollback")
-        used = self.execute("SELECT used FROM policy_days WHERE day=?", (utc_day(now),)).fetchone()
-        if used and used[0] >= row["daily_call_limit"]:
+        day = utc_day(now)
+        used = self.execute("SELECT used FROM policy_days WHERE day=?", (day,)).fetchone()
+        used = used[0] if used else 0
+        limit = row["daily_call_limit"]
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if self.role in ("chat", "research") and version >= 9:
+            # Shared hard daily cap across both role ledgers (Dot v9).
+            other = Policy(self.db, "chat" if self.role == "research" else "research")
+            used += other.used(day)
+            limit = Policy(self.db).row()["daily_call_limit"]
+        elif self.role is None and version >= 9:
+            used += Policy(self.db, "chat").used(day)
+        if used >= limit:
             reasons.append("daily_budget")
         return reasons
 

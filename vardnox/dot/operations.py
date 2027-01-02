@@ -20,6 +20,8 @@ TEXT = {'type': 'string', 'minLength': 1}
 STAMP = {'type': 'number'}
 FOLD = {'type': 'integer', 'enum': [0, 1]}
 NOTIFY = {'type': 'string', 'enum': ['always', 'changes', 'none']}
+PRIORITY = {'type': 'string', 'enum': ['low', 'normal', 'high']}
+PRIORITIES = ('low', 'normal', 'high')
 ASSET_REFS = {'type': 'object', 'properties': {
     kind: {'type': 'array', 'items': TEXT, 'maxItems': 20} for kind in ('memory', 'data')},
     'additionalProperties': False}
@@ -28,7 +30,8 @@ SCRIPT_FIELDS = dict(execution_mode={'type': 'string', 'enum': ['harness', 'scri
                      on_exception={'type': 'boolean'})
 WINDOW_BATCH = 10000
 RULE_FIELDS = dict(task=TEXT, kind={'type': 'string', 'enum': ['once', 'cron']},
-                   spec=TEXT, timezone=TEXT, fold=FOLD, notify=NOTIFY, asset_refs=ASSET_REFS, **SCRIPT_FIELDS)
+                   spec=TEXT, timezone=TEXT, fold=FOLD, notify=NOTIFY, priority=PRIORITY,
+                   asset_refs=ASSET_REFS, **SCRIPT_FIELDS)
 
 
 def schema(properties, required):
@@ -36,18 +39,22 @@ def schema(properties, required):
 
 
 TOOLS = {
-    'vardnox_task_submit': ('tasks', 'Delegate a self-contained goal only if requested. Pass required named data and memory via asset_refs. Delivery is automatic to this conversation',
-        schema(dict(task=TEXT, due=STAMP, notify=NOTIFY, asset_refs=ASSET_REFS, **SCRIPT_FIELDS), ['task'])),
-    'vardnox_task_update': ('tasks', 'Supplement or request cancellation of exact task ID and current version; running cancellation requires worker confirmation',
-        schema(dict(id=INTEGER, version=INTEGER, action={'type': 'string', 'enum': ['supplement', 'cancel']}, text=TEXT), ['id', 'version', 'action'])),
+    'vardnox_task_submit': ('tasks', 'Create a task only for work the user explicitly delegated. Pass required named data and memory via asset_refs; priority is low, normal or high. Delivery is automatic to this conversation',
+        schema(dict(task=TEXT, due=STAMP, priority=PRIORITY, notify=NOTIFY, asset_refs=ASSET_REFS, **SCRIPT_FIELDS), ['task'])),
+    'vardnox_task_update': ('tasks', 'Change exact task ID and current version: supplement text; modify definition (task, due, priority, notify, asset_refs; unclaimed only); priority; pause; resume; cancel. Running pause/cancel are requests until the worker confirms the stop',
+        schema(dict(id=INTEGER, version=INTEGER,
+                    action={'type': 'string', 'enum': ['supplement', 'modify', 'priority', 'pause', 'resume', 'cancel']},
+                    text=TEXT, task=TEXT, due=STAMP, priority=PRIORITY, notify=NOTIFY, asset_refs=ASSET_REFS),
+               ['id', 'version', 'action'])),
     'vardnox_schedule_create': ('schedules', 'Schedule an explicitly authorised goal. spec: local ISO datetime for once, five-field cron for cron. Explicit IANA timezone. Pass all needed data and memory names in asset_refs. Keep time, addressee and notification policy out of the goal; the worker uses fields and delivers to this conversation. Ambiguous local times require fold',
         schema(dict(RULE_FIELDS, start_after=STAMP), ['task', 'kind', 'spec', 'timezone'])),
     'vardnox_schedule_update': ('schedules', 'Modify, pause, resume or cancel exact schedule ID/version in place; returns queued and already claimed effects. Resume skips paused windows',
         schema(dict(id=INTEGER, version=INTEGER, action={'type': 'string', 'enum': ['modify', 'pause', 'resume', 'cancel']},
                     changes=schema(RULE_FIELDS, [])), ['id', 'version', 'action'])),
-    'vardnox_schedule_exception': ('schedules', 'Move or skip one original UTC window; changes no future regular windows and refuses already claimed work. original_due is the exact UTC epoch of an upcoming window (for example the schedule next_due); local_time is the replacement local datetime in the schedule timezone',
-        schema(dict(id=INTEGER, version=INTEGER, original_due=STAMP, action={'type': 'string', 'enum': ['move', 'skip']}, local_time=TEXT, fold=FOLD),
-               ['id', 'version', 'original_due', 'action'])),
+    'vardnox_schedule_exception': ('schedules', 'Move or skip one original window, identified by local_due (its local datetime in the schedule timezone) or legacy original_due epoch; the service resolves the window. Changes no future regular windows and refuses already claimed work. local_time is the replacement local datetime in the schedule timezone',
+        schema(dict(id=INTEGER, version=INTEGER, original_due=STAMP, local_due=TEXT,
+                    action={'type': 'string', 'enum': ['move', 'skip']}, local_time=TEXT, fold=FOLD),
+               ['id', 'version', 'action'])),
 }
 
 
@@ -89,6 +96,7 @@ def validate(value, spec):
 def task_record(db, ident):
     row = db.execute('''SELECT t.*,m.version,m.execution_mode,m.script_version,m.notify,
         m.origin_inbox,m.cancel_requested,m.schedule_window,m.supplement,m.allow_scripts,m.on_exception,m.asset_refs,
+        m.priority,m.pause_requested,m.paused_from,
         r.stage AS execution_stage,r.native_thread,r.native_turn,r.closed AS process_closed,
         r.delivery_id AS result_delivery_id
         FROM tasks t JOIN dot_task_meta m ON m.task_id=t.id
@@ -98,7 +106,7 @@ def task_record(db, ident):
 
 def schedule_record(db, ident):
     row = db.execute('''SELECT s.*,m.version,m.timezone,m.fold,m.status,m.notify,
-        m.execution_mode,m.script_version,m.catch_up,m.origin_inbox,m.result_digest,m.coalesced_through,m.allow_scripts,m.on_exception,m.asset_refs
+        m.execution_mode,m.script_version,m.catch_up,m.origin_inbox,m.result_digest,m.coalesced_through,m.allow_scripts,m.on_exception,m.asset_refs,m.priority
         FROM schedules s JOIN dot_schedule_meta m ON m.schedule_id=s.id WHERE s.id=?''', (ident,)).fetchone()
     if not row:
         return None
@@ -200,27 +208,106 @@ class Operations:
         cur = self.db.execute("INSERT INTO tasks(task,due,queue_role) VALUES(?,?,'research')", (args['task'], due))
         ident = cur.lastrowid
         self.db.execute("INSERT INTO dot_owners VALUES('task',?,?,?)", (ident, request['owner'], request['scope']))
-        self.db.execute('''INSERT INTO dot_task_meta(task_id,notify,origin_inbox,execution_mode,script_version,allow_scripts,on_exception,asset_refs)
-            VALUES(?,?,?,?,?,?,?,?)''', (ident, args.get('notify', 'always'), request['id'], mode, script, workspace, analysis, json.dumps(refs)))
+        self.db.execute('''INSERT INTO dot_task_meta(task_id,notify,origin_inbox,execution_mode,script_version,allow_scripts,on_exception,asset_refs,priority)
+            VALUES(?,?,?,?,?,?,?,?,?)''', (ident, args.get('notify', 'always'), request['id'], mode, script, workspace, analysis, json.dumps(refs), args.get('priority', 'normal')))
         return dict(before=None, after=task_record(self.db, ident), changed=True)
 
     def task_update(self, args, request, now):
         before = self.current('task', args)
         ident = before['id']
+        action = args['action']
+        status = before['status']
         changed = False
-        if before['status'] in ('queued', 'deferred', 'awaiting_approval', 'running'):
-            if args['action'] == 'supplement':
-                if not args.get('text'):
-                    raise ValueError('supplement_requires_text')
+        if action == 'supplement':
+            if not args.get('text'):
+                raise ValueError('supplement_requires_text')
+            if status in ('queued', 'deferred', 'awaiting_approval', 'running', 'paused', 'blocked'):
                 self.db.execute("UPDATE dot_task_meta SET supplement=supplement || ?,version=version+1 WHERE task_id=?", ('\n' + args['text'], ident))
                 changed = True
-            elif not before['cancel_requested']:
+        elif action == 'cancel':
+            if status not in ('succeeded', 'failed', 'cancelled', 'needs_review') and not before['cancel_requested']:
                 self.db.execute('UPDATE dot_task_meta SET cancel_requested=1,version=version+1 WHERE task_id=?', (ident,))
-                if before['status'] != 'running':
+                if status != 'running':
                     self.db.execute("UPDATE tasks SET status='cancelled',finished=? WHERE id=?", (now, ident))
                     self.db.execute("UPDATE dot_schedule_windows SET status='cancelled' WHERE task_id=?", (ident,))
                     self.db.execute("UPDATE approvals SET status='cancelled',decided_at=? WHERE task_id=? AND status IN ('pending','approved')", (now, ident))
+                    self.db.execute("""UPDATE dot_runs SET status='cancelled',finished=?,updated=?,lease_until=NULL,closed=1
+                        WHERE task_id=? AND status IN ('paused','blocked')""", (now, now, ident))
                 changed = True
+        elif action == 'modify':
+            fields = {key: args[key] for key in ('task', 'due', 'priority', 'notify', 'asset_refs') if key in args}
+            if not fields:
+                raise ValueError('changes_required')
+            if status not in ('queued', 'deferred', 'awaiting_approval', 'paused'):
+                raise ValueError('task_not_editable')
+            if status == 'paused' and before['paused_from'] in ('running', None) and before['pause_requested']:
+                raise ValueError('pause_in_progress')
+            if 'task' in fields and not fields['task'].strip():
+                raise ValueError('invalid_task_text')
+            if 'due' in fields:
+                fields['due'] = calendar.number(fields['due'])
+            if 'asset_refs' in fields:
+                from .assets import validate_refs
+                refs = validate_refs(self.home, self.state, request['owner'], request['scope'], fields['asset_refs'])
+                fields['asset_refs'] = json.dumps(refs, sort_keys=True)
+            for key, value in fields.items():
+                if key in ('task', 'due'):
+                    self.db.execute(f'UPDATE tasks SET {key}=? WHERE id=?', (value, ident))
+                else:
+                    self.db.execute(f'UPDATE dot_task_meta SET {key}=? WHERE task_id=?', (value, ident))
+            if 'task' in fields or 'due' in fields:
+                # A changed definition cannot reuse a prior approval for other content.
+                self.db.execute("UPDATE approvals SET status='cancelled',decided_at=? WHERE task_id=? AND status IN ('pending','approved')", (now, ident))
+            if before['status'] == 'awaiting_approval' and ('task' in fields or 'due' in fields):
+                self.db.execute("UPDATE tasks SET status='paused' WHERE id=?", (ident,))
+                self.db.execute("UPDATE dot_task_meta SET paused_from='awaiting_approval' WHERE task_id=?", (ident,))
+            self.db.execute('UPDATE dot_task_meta SET version=version+1 WHERE task_id=?', (ident,))
+            changed = True
+        elif action == 'priority':
+            if args.get('priority') not in PRIORITIES:
+                raise ValueError('invalid_priority')
+            if status in ('succeeded', 'failed', 'cancelled', 'needs_review'):
+                raise ValueError('task_ended')
+            if args['priority'] != before['priority']:
+                self.db.execute('UPDATE dot_task_meta SET priority=?,version=version+1 WHERE task_id=?', (args['priority'], ident))
+                changed = True
+        elif action == 'pause':
+            if status == 'paused':
+                changed = False
+            elif status == 'running':
+                if not before['pause_requested']:
+                    self.db.execute('UPDATE dot_task_meta SET pause_requested=1,version=version+1 WHERE task_id=?', (ident,))
+                    changed = True
+            elif status in ('queued', 'deferred', 'awaiting_approval', 'blocked'):
+                self.db.execute("UPDATE tasks SET status='paused' WHERE id=?", (ident,))
+                self.db.execute("""UPDATE dot_task_meta SET paused_from=?,pause_requested=0,version=version+1
+                    WHERE task_id=?""", (status, ident))
+                self.db.execute("UPDATE dot_schedule_windows SET status='paused' WHERE task_id=? AND status IN ('queued','deferred')", (ident,))
+                changed = True
+            else:
+                raise ValueError('task_ended')
+        elif action == 'resume':
+            if status in ('paused', 'blocked'):
+                approved = self.db.execute("""SELECT status FROM approvals WHERE task_id=?
+                    AND status IN ('pending','approved') ORDER BY id DESC LIMIT 1""", (ident,)).fetchone()
+                if before['paused_from'] == 'awaiting_approval' and approved is None:
+                    raise ValueError('approval_expired')
+                target = before['paused_from'] if before['paused_from'] in ('deferred', 'awaiting_approval') else 'queued'
+                if status == 'blocked':
+                    target = 'queued'
+                self.db.execute('UPDATE tasks SET status=? WHERE id=?', (target, ident))
+                self.db.execute("""UPDATE dot_task_meta SET pause_requested=0,paused_from=NULL,version=version+1
+                    WHERE task_id=?""", (ident,))
+                self.db.execute("UPDATE dot_schedule_windows SET status='queued' WHERE task_id=? AND status IN ('paused','blocked')", (ident,))
+                changed = True
+            elif status == 'running' and before['pause_requested']:
+                # Cancel a pause request before the worker confirmed any stop.
+                self.db.execute('UPDATE dot_task_meta SET pause_requested=0,version=version+1 WHERE task_id=?', (ident,))
+                changed = True
+            elif status in ('queued', 'deferred', 'awaiting_approval'):
+                changed = False
+            else:
+                raise ValueError('task_ended')
         return dict(before=before, after=task_record(self.db, ident), changed=changed)
 
     def schedule_create(self, args, request, now):
@@ -236,8 +323,8 @@ class Operations:
         cur = self.db.execute('''INSERT INTO schedules(task,kind,spec,next_due,created,queue_role)
             VALUES(?,?,?,?,?,'research')''', (args['task'], args['kind'], spec, due, now))
         ident = cur.lastrowid
-        self.db.execute('''INSERT INTO dot_schedule_meta(schedule_id,timezone,fold,notify,origin_inbox,execution_mode,script_version,allow_scripts,on_exception,asset_refs)
-            VALUES(?,?,?,?,?,?,?,?,?,?)''', (ident, args['timezone'], args.get('fold'), args.get('notify', 'always'), request['id'], mode, script, workspace, analysis, json.dumps(refs,sort_keys=True)))
+        self.db.execute('''INSERT INTO dot_schedule_meta(schedule_id,timezone,fold,notify,origin_inbox,execution_mode,script_version,allow_scripts,on_exception,asset_refs,priority)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)''', (ident, args['timezone'], args.get('fold'), args.get('notify', 'always'), request['id'], mode, script, workspace, analysis, json.dumps(refs,sort_keys=True), args.get('priority', 'normal')))
         self.db.execute("INSERT INTO dot_owners VALUES('schedule',?,?,?)", (ident, request['owner'], request['scope']))
         return dict(before=None, after=schedule_record(self.db, ident), changed=True)
 
@@ -322,16 +409,25 @@ class Operations:
             self.db.execute('''UPDATE schedules SET task=?,kind=?,spec=?,next_due=?,enabled=?,last_error=NULL
                 WHERE id=?''', (fields['task'], fields['kind'], fields['spec'], due, int(status == 'active'), before['id']))
             self.db.execute('''UPDATE dot_schedule_meta SET version=version+1,timezone=?,fold=?,notify=?,status=?,
-                execution_mode=?,script_version=?,allow_scripts=?,on_exception=?,asset_refs=? WHERE schedule_id=?''',
+                execution_mode=?,script_version=?,allow_scripts=?,on_exception=?,asset_refs=?,priority=? WHERE schedule_id=?''',
                 (fields['timezone'], fields['fold'], fields['notify'], status, fields['execution_mode'], fields['script_version'],
-                 fields['allow_scripts'], fields['on_exception'], fields['asset_refs'], before['id']))
+                 fields['allow_scripts'], fields['on_exception'], fields['asset_refs'], fields['priority'], before['id']))
         return dict(before=before, after=schedule_record(self.db, before['id']), changed=changed, queued=queued, claimed=claimed)
 
     def schedule_exception(self, args, request, now):
         before = self.current('schedule', args)
         if before['status'] != 'active':
             raise ValueError('schedule_not_active')
-        original = calendar.number(args['original_due'])
+        original = None
+        if args.get('original_due') is not None:
+            original = calendar.number(args['original_due'])
+        if args.get('local_due') is not None:
+            resolved = calendar.resolve_window(before, args['local_due'], args.get('fold'))
+            if original is not None and resolved != original:
+                raise ValueError('original_due_mismatch')
+            original = resolved
+        if original is None:
+            raise ValueError('window_identifier_required')
         if not calendar.is_window(before, original):
             raise ValueError('not_original_window')
         window = self.db.execute('SELECT w.*,t.status AS task_status FROM dot_schedule_windows w LEFT JOIN tasks t ON t.id=w.task_id WHERE w.schedule_id=? AND w.original_due=?', (before['id'], original)).fetchone()
@@ -368,8 +464,87 @@ class Operations:
                     self.db.execute("UPDATE dot_schedule_windows SET due=? WHERE schedule_id=? AND original_due=?", (due, before['id'], original))
                 self.db.execute('UPDATE dot_task_meta SET version=version+1 WHERE task_id=?', (window['task_id'],))
                 queued.append(dict(self.db.execute('SELECT id,status,due FROM tasks WHERE id=?', (window['task_id'],)).fetchone()))
-        return dict(before=before, after=schedule_record(self.db, before['id']), changed=changed,
-                    original_due=original, replacement_due=due, queued=queued, claimed=[])
+        after = schedule_record(self.db, before['id'])
+        original_local = calendar.local_iso(original, before['timezone'])
+        replacement_local = calendar.local_iso(due, before['timezone']) if due is not None else None
+        return dict(before=before, after=after, changed=changed,
+                    original_due=original, original_local=original_local,
+                    replacement_due=due, replacement_local=replacement_local,
+                    timezone=before['timezone'], queued=queued, claimed=[])
+
+
+    def job_action(self, args, call_id):
+        from . import jobs
+        validate(args, jobs.TOOLS['vardnox_job_action'][2])
+        if not isinstance(call_id, str) or not call_id or len(call_id) > 256:
+            raise ValueError('invalid_call_id')
+        payload = json.dumps(args, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        with self.state.write_transaction():
+            request = self.context('jobs')
+            old = self.db.execute('''SELECT p.* FROM dot_operation_calls c JOIN dot_operations p ON p.id=c.operation_id
+                WHERE c.inbox_id=? AND c.call_id=?''', (request['id'], call_id)).fetchone()
+            if old:
+                if old['name'] != 'vardnox_job_action' or old['digest'] != digest:
+                    raise ValueError('call_id_conflict')
+                return json.loads(old['receipt'])
+            old = self.db.execute("SELECT id,receipt FROM dot_operations WHERE inbox_id=? AND name='vardnox_job_action' AND digest=?",
+                                  (request['id'], digest)).fetchone()
+            if old:
+                self.db.execute('INSERT INTO dot_operation_calls VALUES(?,?,?)', (request['id'], call_id, old['id']))
+                return json.loads(old['receipt'])
+            jobs.sync(self.home, self.state)
+            row = self.db.execute('SELECT * FROM dot_external_jobs WHERE job_key=?', (args['job_key'],)).fetchone()
+            if row is None:
+                raise ValueError('object_not_visible')
+            entry = dict(row)
+            try:
+                same = store.binding_for(entry['owner']) == store.binding_for(request['owner'])
+            except ValueError:
+                same = False
+            if not same:
+                raise ValueError('object_not_visible')
+            if entry['version'] != args['version']:
+                raise ValueError('version_conflict')
+            if args['action'] not in jobs.allowed_actions(entry):
+                raise ValueError('action_not_allowed')
+            receipt_id = self.db.execute('''INSERT INTO dot_operations(inbox_id,call_id,name,digest,receipt,created)
+                VALUES(?,?,?,?,?,?)''', (request['id'], call_id, 'vardnox_job_action', digest, '{}', time.time())).lastrowid
+            self.db.execute('INSERT INTO dot_operation_calls VALUES(?,?,?)', (request['id'], call_id, receipt_id))
+            cached = self.db.execute('SELECT * FROM dot_external_job_state WHERE job_key=?', (entry['job_key'],)).fetchone()
+            before = None
+            if cached is not None and cached['data']:
+                try:
+                    before = dict(json.loads(cached['data']), sampled_at=cached['observed'])
+                except ValueError:
+                    before = None
+            op_id = self.db.execute('''INSERT INTO dot_external_job_ops(job_key,action,digest,request_id,state,detail,before,created,updated)
+                VALUES(?,?,?,?,'requested',?,?,?,?)''',
+                (entry['job_key'], args['action'], digest, request['id'], None,
+                 json.dumps(before, ensure_ascii=False) if before else None, time.time(), time.time())).lastrowid
+        try:
+            outcome = jobs.apply_action(entry, args['action'])
+        except ValueError as exc:
+            outcome = {'state': 'failed', 'detail': str(exc), 'applied': False}
+        now = time.time()
+        with self.state.write_transaction():
+            after = outcome.get('observation')
+            self.db.execute('UPDATE dot_external_job_ops SET state=?,detail=?,after=?,updated=? WHERE id=?',
+                            (outcome.get('state'), outcome.get('detail'),
+                             json.dumps(after, ensure_ascii=False) if after else None, now, op_id))
+            if after and after.get('status') == 'observed':
+                self.db.execute('''INSERT INTO dot_external_job_state(job_key,observed,data,error)
+                    VALUES(?,?,?,NULL) ON CONFLICT(job_key) DO UPDATE SET observed=excluded.observed,
+                    data=excluded.data, error=NULL''',
+                    (entry['job_key'], after.get('sampled_at', now), json.dumps(after, ensure_ascii=False)))
+            result = dict(receipt_id=receipt_id, request_id=request['id'], job_key=entry['job_key'],
+                          action=args['action'], version=entry['version'],
+                          state=outcome.get('state'), detail=outcome.get('detail'),
+                          changed=outcome.get('state') == 'applied', before=before, after=after,
+                          allowed_actions=jobs.allowed_actions(entry), observed_at=now)
+            self.db.execute('UPDATE dot_operations SET receipt=? WHERE id=?',
+                            (json.dumps(result, ensure_ascii=False), receipt_id))
+            return result
 
 
 def materialize(home, state, now):
@@ -406,6 +581,7 @@ def materialize(home, state, now):
             windows = [r[0] for r in early]
             cursor = rule['next_due']
             once_done = False
+            calendar_error = None
             try:
                 for _ in range(WINDOW_BATCH):
                     if cursor > now:
@@ -420,9 +596,9 @@ def materialize(home, state, now):
                         cursor = calendar.next_due(rule['kind'], rule['spec'], rule['timezone'], now, rule['fold'])
                         state.db.execute('UPDATE dot_schedule_meta SET coalesced_through=? WHERE schedule_id=?', (now, rule['id']))
             except ValueError as exc:
-                state.db.execute('UPDATE schedules SET enabled=0,last_error=? WHERE id=?', (str(exc), rule['id']))
-                state.db.execute("UPDATE dot_schedule_meta SET status='paused',version=version+1 WHERE schedule_id=?", (rule['id'],))
-                continue
+                # Later windows may fail (for example a DST gap); already due
+                # valid windows must still be materialized before pausing.
+                calendar_error = str(exc)
             for original in sorted(set(windows)):
                 if state.db.execute('SELECT 1 FROM dot_schedule_windows WHERE schedule_id=? AND original_due=?', (rule['id'], original)).fetchone():
                     continue
@@ -448,12 +624,16 @@ def materialize(home, state, now):
                     else:
                         task_id = state.db.execute("INSERT INTO tasks(task,due,schedule_id,queue_role) VALUES(?,?,?,'research')", (rule['task'], due, rule['id'])).lastrowid
                         state.db.execute("INSERT INTO dot_owners VALUES('task',?,?,?)", (task_id, item['owner'], item['scope']))
-                        state.db.execute('''INSERT INTO dot_task_meta(task_id,execution_mode,script_version,notify,origin_inbox,schedule_window,allow_scripts,on_exception,asset_refs)
-                            VALUES(?,?,?,?,?,?,?,?,?)''', (task_id, rule['execution_mode'], rule['script_version'], rule['notify'], rule['origin_inbox'], original, rule['allow_scripts'], rule['on_exception'], rule['asset_refs']))
+                        state.db.execute('''INSERT INTO dot_task_meta(task_id,execution_mode,script_version,notify,origin_inbox,schedule_window,allow_scripts,on_exception,asset_refs,priority)
+                            VALUES(?,?,?,?,?,?,?,?,?,?)''', (task_id, rule['execution_mode'], rule['script_version'], rule['notify'], rule['origin_inbox'], original, rule['allow_scripts'], rule['on_exception'], rule['asset_refs'], rule.get('priority', 'normal')))
                         created.append(task_id)
                         status = 'queued'
                     state.db.execute('UPDATE schedules SET last_enqueued=? WHERE id=?', (now, rule['id']))
                 state.db.execute('INSERT INTO dot_schedule_windows VALUES(?,?,?,?,?,?)', (rule['id'], original, due, rule['version'], task_id, status))
+            if calendar_error is not None:
+                state.db.execute('UPDATE schedules SET enabled=0,last_error=? WHERE id=?', (calendar_error, rule['id']))
+                state.db.execute("UPDATE dot_schedule_meta SET status='paused',version=version+1 WHERE schedule_id=?", (rule['id'],))
+                continue
             if once_done and state.db.execute('SELECT 1 FROM dot_schedule_windows WHERE schedule_id=? AND original_due=?', (rule['id'], rule['next_due'])).fetchone():
                 state.db.execute('UPDATE schedules SET enabled=0 WHERE id=?', (rule['id'],))
                 state.db.execute("UPDATE dot_schedule_meta SET status='completed',version=version+1 WHERE schedule_id=?", (rule['id'],))

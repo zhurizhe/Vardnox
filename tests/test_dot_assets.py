@@ -172,6 +172,28 @@ class AssetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'permission_changed'):
             assets.read_data(self.home, self.owner, 'sample')
 
+    def test_snapshot_freshness_is_calculated_at_read_time(self):
+        self.data()
+        path = self.home / 'data/sample.json'
+        box = Toolbox(self.home, self.state, self.owner, 'main')
+        # 23:15:39 UTC to 23:17:50 UTC: 131 seconds, not ten minutes.
+        for age, expected in ((131, 'fresh'), (600, 'fresh'), (601, 'stale'), (-1, 'invalid')):
+            with self.subTest(age=age):
+                path.write_text(json.dumps({"observed_utc": "2027-01-01T23:15:39+00:00",
+                                            "max_age_seconds": 600}))
+                # Epoch is derived independently from the ISO fixture, not the implementation.
+                from datetime import datetime
+                now = datetime.fromisoformat("2027-01-01T23:15:39+00:00").timestamp() + age
+                with patch('vardnox.dot.assets.time.time', return_value=now):
+                    result = box.dispatch('vardnox_data_read', dict(ref='sample'), 'read')
+                self.assertEqual(result['snapshot_freshness']['status'], expected)
+                self.assertEqual(result['snapshot_freshness']['age_seconds'], age)
+                self.assertEqual(result['content'], path.read_text())
+        for bad in ('not-a-time', '2027-01-01T23:15:39'):
+            path.write_text(json.dumps({"observed_utc": bad, "max_age_seconds": 600}))
+            result = box.dispatch('vardnox_data_read', dict(ref='sample'), 'read')
+            self.assertEqual(result['snapshot_freshness']['status'], 'invalid')
+
     def test_data_limits_links_and_malformed_json_fail_closed(self):
         self.data()
         path = self.home / 'data/sample.json'

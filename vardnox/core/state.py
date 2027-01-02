@@ -12,13 +12,15 @@ from .errors import HINTS
 from .policy import Policy
 from .schedule import advance_due, initial_due
 
-CURRENT_SCHEMA = 8
+CURRENT_SCHEMA = 9
 
 
 class State:
-    def __init__(self, home: Path, *, migrate: bool = True, dot_migrate: bool = False):
+    def __init__(self, home: Path, *, migrate: bool = True, dot_migrate: bool = False,
+                 restricted: bool = False):
         database = home / "tasks/state.sqlite3"
         self.role = None
+        self.restricted = False
         dot = False
         config_path = home / "config.toml"
         if config_path.is_file():
@@ -54,7 +56,7 @@ class State:
         if version > CURRENT_SCHEMA:
             self.db.close()
             raise RuntimeError("Database schema is newer than this program; upgrade Vardnox or restore a backup")
-        if version == 8 and not dot and migrate:
+        if version >= 8 and not dot and migrate:
             self.db.close()
             raise RuntimeError("Dot database requires [dot] enabled=true")
         existing = version > 0 or self.db.execute(
@@ -91,6 +93,11 @@ class State:
                 if dot and version < 8:
                     from ..dot.store import migrate as migrate_dot
                     migrate_dot(self.db)
+                    version = 8
+                if dot and version < 9:
+                    from ..dot.store import migrate_v9
+                    migrate_v9(self.db)
+                    version = 9
         if self.db.execute("PRAGMA user_version").fetchone()[0] >= 7:
             if self.role is not None and migrate:
                 with self.write_transaction():
@@ -102,9 +109,14 @@ class State:
             if self.role is not None and not split:
                 self.db.close()
                 raise ValueError("Shared task database must first be opened by a worker")
-        if self.db.execute("PRAGMA user_version").fetchone()[0] == 8:
-            # Dot's two roles share the instance attempt gate.
-            self.policy = Policy(self.db)
+        if self.db.execute("PRAGMA user_version").fetchone()[0] == 9:
+            # Shared budget ledger; failure gates are role-scoped by the caller.
+            self.policy = Policy(self.db, self.role)
+        if restricted:
+            # Research executors get no direct writes; all mutations go through
+            # the trusted management layer (management.Management).
+            self.restricted = True
+            self.db.execute("PRAGMA query_only=1")
 
     @property
     def worker_role(self):

@@ -18,7 +18,7 @@ from vardnox.core import outbox, service_state
 from vardnox.core.governance import read_config
 from vardnox.core.policy import Policy, load_policy, utc_day
 from vardnox.core.state import State
-from vardnox.dot import background, operations, session, store, worker
+from vardnox.dot import background, budget, operations, session, store, worker
 from vardnox.dot.tools import Toolbox
 from vardnox.editions.app_server import NativeError, Reply
 from vardnox.home import initialize
@@ -230,7 +230,7 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(observed, ['completed'])
         self.assertEqual(self.job(ident)['status'], 'succeeded')
         self.assertEqual({r[0] for r in self.calls}, {'chat', 'research'})
-        self.assertEqual(self.state.policy.used(utc_day(time.time())), 2)
+        self.assertEqual(self.state.policy.used(utc_day(time.time())) + Policy(self.state.db, 'chat').used(utc_day(time.time())), 2)
 
     def test_supplement_targets_job_and_cancel_waits_for_verified_close(self):
         first, other = self.submit(), self.submit('other task')
@@ -368,6 +368,8 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(self.state.db.execute('SELECT count(*) FROM call_attempts').fetchone()[0], 0)
 
     def test_failure_gate_blocks_both_roles_without_repeating_failed_task(self):
+        # T38: research local failure stops further research work but keeps the
+        # foreground chat available (only the shared daily cap is shared).
         self.config.write_text(self.text.replace('[policy]', '[policy]\nfailure_threshold = 1'))
         first, other = self.submit(), self.submit('later')
         with patch.object(background.native, 'open_server', side_effect=NativeError('quota')):
@@ -375,9 +377,12 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(self.job(first)['status'], 'failed')
         self.assertIsNone(self.process())
         self.assertEqual(self.job(other)['status'], 'queued')
+        self.assertIn('consecutive_failures', self.state.policy.reasons(time.time()))
+        self.assertNotIn('consecutive_failures', Policy(self.state.db, 'chat').reasons(time.time()))
         ident = store.ingest(self.home, self.state, self.owner, 'main', 'next', 'continue')
-        session.process_one(self.home, self.state)
-        self.assertEqual(self.state.db.execute('SELECT error FROM dot_inbox WHERE id=?', (ident,)).fetchone()[0], 'policy_blocked')
+        with self.state.write_transaction():
+            self.assertGreater(budget.reserve(self.state, read_config(self.home), inbox_id=ident), 0)
+        self.assertIsNone(self.process())
 
     def test_revoke_or_disable_while_running_interrupts_and_never_returns_private_result(self):
         ident = self.submit()
@@ -443,10 +448,13 @@ class BackgroundTests(unittest.TestCase):
         with worker.owned(self.home, self.state, 'research') as generation:
             service_state.set_task(self.state.db, generation, ident, time.time() + 30, 'private scope observation')
             visible = Toolbox(self.home, self.state, self.owner, 'thread:101.1').status()['workers']
-            hidden = Toolbox(self.home, self.state, self.owner, 'main').status()['workers']
+            other_thread = Toolbox(self.home, self.state, self.owner, 'thread:other').status()['workers']
+            management = Toolbox(self.home, self.state, self.owner, 'main').status()['workers']
         self.assertIn('private scope observation', str(visible))
-        self.assertNotIn('private scope observation', str(hidden))
-        self.assertIsNone(hidden[0]['current_task'])
+        # Another thread scope cannot see it; the authorised management DM may.
+        self.assertNotIn('private scope observation', str(other_thread))
+        self.assertIsNone(other_thread[0]['current_task'])
+        self.assertIn('private scope observation', str(management))
 
     def test_split_homes_keep_independent_roles_with_one_shared_budget(self):
         ident = self.submit()
@@ -465,7 +473,7 @@ class BackgroundTests(unittest.TestCase):
             worker.work(*homes['research'], once=True)
         self.assertEqual(self.job(ident)['status'], 'succeeded')
         self.assertEqual([c[0] for c in self.calls], ['research'])
-        self.assertEqual(homes['chat'][1].policy.used(utc_day(time.time())), 1)
+        self.assertEqual(Policy(homes['chat'][1].db).used(utc_day(time.time())), 1)
         with self.assertRaisesRegex(ValueError, 'role'):
             worker.work(*homes['chat'], once=True, role='research')
 
