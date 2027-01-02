@@ -310,7 +310,8 @@ def deliver(state, row, event_id, text, *, full=True, now=None, task_id=None):
 
 def reply(state, row, text, *, full=False, now=None):
     now = time.time() if now is None else now
-    delivery = deliver(state, row, "dot:" + str(row["id"]), text, full=full, now=now)
+    identity = json.dumps([row["owner"], row["event_id"]], separators=(",", ":"))
+    delivery = deliver(state, row, "dot:" + identity, text, full=full, now=now)
     state.db.execute("""UPDATE dot_inbox SET response=(SELECT payload FROM deliveries WHERE id=?),
                      delivery_id=?,finished=? WHERE id=?""", (delivery, delivery, now, row["id"]))
     return delivery
