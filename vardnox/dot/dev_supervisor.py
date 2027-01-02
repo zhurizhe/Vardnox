@@ -84,6 +84,15 @@ class Supervisor:
         self.bwrap = config.get('bwrap', '/usr/bin/bwrap')
         self.python = config.get('python', '/usr/bin/python3')
         self.python_lib = config.get('python_lib', '/usr/lib/python3.12')
+        # An unbounded tmpfs or per-file RLIMIT_FSIZE is not a task disk
+        # quota. Refuse old bubblewrap versions instead of mounting host disk.
+        try:
+            help_result = subprocess.run([self.bwrap, '--help'], stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, timeout=5, check=True)
+        except (OSError, subprocess.SubprocessError):
+            raise ProtocolError('isolation_unavailable') from None
+        if b'--size ' not in help_result.stdout:
+            raise ProtocolError('aggregate_disk_limit_unavailable')
         self.busy = threading.Lock()
         self.stop = False
 
@@ -106,10 +115,7 @@ class Supervisor:
                 (resource.RLIMIT_CORE, (0, 0)),
             ]
             for kind, value in pairs:
-                try:
-                    resource.setrlimit(kind, value)
-                except (ValueError, OSError):
-                    pass
+                resource.setrlimit(kind, value)
         return apply
 
     def _write_tree(self, root, files):
@@ -133,11 +139,8 @@ class Supervisor:
         try:
             src = sandbox / 'src'
             chk = sandbox / 'checks'
-            tmp = sandbox / 'tmp'
             src.mkdir(mode=0o755)
             chk.mkdir(mode=0o755)
-            tmp.mkdir(mode=0o700)
-            (tmp / 'home').mkdir(mode=0o700)
             self._write_tree(src, files)
             self._write_tree(chk, checks)
             argv = list(command['argv'])
@@ -148,13 +151,26 @@ class Supervisor:
                 argv = [item.replace('{check}', name) for item in argv]
             bwrap = [
                 self.bwrap, '--die-with-parent', '--new-session', '--unshare-all', '--cap-drop', 'ALL',
-                '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
-                '--ro-bind', '/usr', '/usr',
-                '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
-                '--symlink', 'usr/bin', '/bin',
+                '--proc', '/proc', '--dev', '/dev',
+                '--size', str(int(limits['disk_mb']) * 1024 * 1024), '--tmpfs', '/tmp',
+                '--dir', '/tmp/home',
+            ]
+            # No broad /usr bind (it includes /usr/local production code).
+            # Only system libraries and the pre-registered interpreter/libs.
+            for lib in ('/usr/lib', '/usr/lib64'):
+                if os.path.isdir(lib):
+                    bwrap += ['--ro-bind', lib, lib]
+            for lib in ('/lib', '/lib64'):
+                if os.path.islink(lib):
+                    bwrap += ['--symlink', os.readlink(lib), lib]
+                elif os.path.isdir(lib):
+                    bwrap += ['--ro-bind', lib, lib]
+            if not self.python_lib.startswith(('/usr/lib/', '/usr/lib64/')):
+                bwrap += ['--ro-bind', self.python_lib, '/runtime/lib/' + Path(self.python_lib).name]
+            bwrap += [
                 '--ro-bind', self.python, '/runtime/bin/python3',
                 '--ro-bind', str(chk), '/checks', '--ro-bind', str(src), '/src',
-                '--bind', str(tmp), '/tmp', '--chdir', '/src',
+                '--chdir', '/src',
                 '--clearenv', '--setenv', 'PATH', '/runtime/bin', '--setenv', 'LANG', 'C.UTF-8',
                 '--setenv', 'LC_ALL', 'C.UTF-8', '--setenv', 'HOME', '/tmp/home',
                 '--setenv', 'TMPDIR', '/tmp', '--',
@@ -166,23 +182,23 @@ class Supervisor:
             emit({'type': 'started', 'job_nonce': nonce, 'seq': job['seq'], 'pid': proc.pid})
             done = threading.Event()
             result = {}
+            output_lock = threading.Lock()
+            output_left = int(limits['output_bytes'])
 
             def reader(stream, name):
-                cap = int(limits['output_bytes'])
+                nonlocal output_left
                 chunks = []
-                total = 0
                 while True:
                     block = stream.read(4096)
                     if not block:
                         break
-                    if total < cap:
-                        take = block[:cap - total]
-                        chunks.append(take)
-                        total += len(take)
+                    with output_lock:
+                        take = block[:output_left]
+                        output_left -= len(take)
                         if len(take) < len(block):
                             result['truncated'] = True
-                    else:
-                        result['truncated'] = True
+                    if take:
+                        chunks.append(take)
                 result[name] = chunks
 
             threads = [threading.Thread(target=reader, args=(proc.stdout, 'stdout'), daemon=True),
@@ -315,8 +331,10 @@ def _validate_job(job, commands):
     limits = job.get('limits')
     if not isinstance(limits, dict) or set(limits) != {'cpu', 'cpu_seconds', 'memory_mb', 'pids', 'disk_mb', 'output_bytes'}:
         raise ProtocolError('invalid_limits')
+    ceilings = {'cpu': 4, 'cpu_seconds': 7200, 'memory_mb': 2048,
+                'pids': 128, 'disk_mb': 256, 'output_bytes': 256 * 1024}
     for key, value in limits.items():
-        if type(value) is not int or value <= 0:
+        if type(value) is not int or not 0 < value <= ceilings[key]:
             raise ProtocolError('invalid_limits')
     return job
 

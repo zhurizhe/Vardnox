@@ -113,12 +113,20 @@ class DevelopmentBase(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         initialize(self.home)
         self.config_path = self.home / 'config.toml'
+        self.rules_dir = self.home / 'approved-dev-rules'
+        self.rules_dir.mkdir()
+        self.rule_specs = []
+        for name in ('CONSTITUTION.md', 'DISPATCH_PROTOCOL.md', 'DEVELOPMENT_CONSTITUTION.md'):
+            body = ('Synthetic approved rule: ' + name + '\n').encode()
+            (self.rules_dir / name).write_bytes(body)
+            self.rule_specs.append({'id': name, 'version': 'fixture-v1', 'sha256': _sha(body)})
+        (self.rules_dir / 'manifest.json').write_text(json.dumps(self.rule_specs))
         permissions = 'permissions = ["tasks", "schedules", "development"]'
         if self.confirm is not None:
             permissions += '\nconfirm = ["' + self.confirm + '"]'
         text = DOT.replace('[dot]', '[dot]\n' + permissions)
         if self.dev_enabled:
-            text = text.replace('[harness]', '[dot.development]\nenabled = true\n[harness]')
+            text = text.replace('[harness]', '[dot.development]\nenabled = true\nrules_dir = ' + json.dumps(str(self.rules_dir)) + '\n[harness]')
         self.config_path.write_text(text)
         self.state = State(self.home)
         self.db = self.state.db
@@ -171,7 +179,7 @@ class DevelopmentBase(unittest.TestCase):
                         'output_bytes': 65536, 'wall_seconds': 600, 'per_command_seconds': 10},
             'budget': {'priority': 'normal', 'not_before': 0, 'deadline': int(time.time()) + 900,
                        'model_turns': 2, 'requests': 8, 'tokens': 64000, 'cost_limit': 0},
-            'rules': [{'id': 'CONSTITUTION.md', 'version': 'v1.2', 'sha256': 'a' * 64}],
+            'rules': [dict(item) for item in self.rule_specs],
             'routes': [],
             'reviewer': 'dot-independent',
         }
@@ -234,8 +242,14 @@ class FullFlowTests(DevelopmentBase):
         self.assertEqual(_git(ws['path'], 'rev-parse', 'HEAD'), self.commit)
         self.assertNotEqual((Path(ws['path']) / WRITE).read_bytes(), self.baseline_text.encode('utf-8'))
 
+        preview = development.review(self.home, self.state, task_id, digest,
+                                     reviewer='dot-independent', runner=self.runner)
+        self.assertEqual(preview['decision'], 'pending')
+        self.assertTrue(preview['replay_ok'])
+        self.assertEqual(self.task(task_id)['status'], 'needs_review')
+        self.assertEqual(self.db.execute('SELECT count(*) FROM dot_dev_reviews WHERE task_id=?', (task_id,)).fetchone()[0], 0)
         result = development.review(self.home, self.state, task_id, digest,
-                                    reviewer='dot-independent', runner=self.runner)
+                                    reviewer='dot-independent', decision='accepted', runner=self.runner)
         self.assertEqual(result['decision'], 'accepted')
         self.assertTrue(result['replay_ok'])
         final = self.task(task_id)
@@ -332,6 +346,56 @@ class FullFlowTests(DevelopmentBase):
         ws = self.db.execute('SELECT * FROM dot_dev_workspaces WHERE task_id=?', (task_id,)).fetchone()
         content = (Path(ws['path']) / WRITE).read_bytes()
         self.assertEqual(_sha(content), _sha(self.baseline_text.encode('utf-8')))
+
+    def test_parent_symlink_is_rejected_before_read_or_edit(self):
+        box, card = self.prepare()
+        task_id = self.submit(box, card)['after']['id']
+        external = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'outside'
+        external.mkdir()
+        sentinel = external / 'publish.py'
+        sentinel.write_text('external canary')
+        rejected = []
+        def driver(session):
+            core = Path(session.workspace['path']) / 'vardnox/core'
+            moved = core.with_name('core-original')
+            core.rename(moved)
+            core.symlink_to(external, target_is_directory=True)
+            try:
+                try:
+                    session.dispatch('read', {'file_id': WRITE}, 'symlink-read')
+                except development.DevError:
+                    rejected.append('read')
+                try:
+                    session.dispatch('edit', {'file_id': WRITE, 'before_sha256': _sha(b'external canary'),
+                                   'replacements': [{'start': 0, 'end': 1, 'text': 'X'}]}, 'symlink-edit')
+                except development.DevError:
+                    rejected.append('edit')
+            finally:
+                core.unlink()
+                moved.rename(core)
+        self.run_task(driver)
+        self.assertEqual(rejected, ['read', 'edit'])
+        self.assertEqual(sentinel.read_text(), 'external canary')
+        self.assertEqual(self.task(task_id)['status'], 'failed')
+        self.assertEqual(self.db.execute('SELECT count(*) FROM dot_dev_evidence WHERE task_id=?', (task_id,)).fetchone()[0], 0)
+
+    def test_existing_intended_effect_cannot_write_again(self):
+        box, card = self.prepare()
+        task_id = self.submit(box, card)['after']['id']
+        def driver(session):
+            raw = self.baseline_text.encode()
+            new = ('#' + self.baseline_text).encode()
+            intent = development._canonical({'file': WRITE, 'before': _sha(raw), 'after': _sha(new)}).decode()
+            key = f'dev:{task_id}:1:edit:1'
+            session.manager.begin_effect(session.ctx.run, key, _sha(intent.encode()), intent)
+            session.dispatch('edit', {'file_id': WRITE, 'before_sha256': _sha(raw),
+                           'replacements': [{'start': 0, 'end': 0, 'text': '#'}]}, 'edit-replay')
+        self.run_task(driver)
+        ws = self.db.execute('SELECT * FROM dot_dev_workspaces WHERE task_id=?', (task_id,)).fetchone()
+        self.assertEqual((Path(ws['path']) / WRITE).read_bytes(), self.baseline_text.encode())
+        self.assertEqual(self.task(task_id)['status'], 'needs_review')
+        self.assertEqual(ws['status'], 'isolated')
+        self.assertEqual(self.db.execute('SELECT status FROM dot_effects WHERE task_id=?', (task_id,)).fetchone()[0], 'intended')
 
     def test_edit_accepts_unique_old_new_replacement(self):
         box, card = self.prepare()
@@ -507,6 +571,52 @@ class CardAndApprovalTests(DevelopmentBase):
         self.assertEqual(self.db.execute('SELECT count(*) FROM dot_dev_cards').fetchone()[0], 0)
 
 
+class RuleBindingTests(DevelopmentBase):
+    def test_drift_before_prepare_blocks_card(self):
+        (self.rules_dir / 'CONSTITUTION.md').write_text('replaced')
+        with self.assertRaises(development.DevError) as caught:
+            self.prepare()
+        self.assertEqual(caught.exception.code, 'policy_drift')
+        self.assertEqual(self.db.execute('SELECT count(*) FROM dot_dev_cards').fetchone()[0], 0)
+
+    def test_drift_after_submission_blocks_before_model(self):
+        box, card = self.prepare()
+        task_id = self.submit(box, card)['after']['id']
+        (self.rules_dir / 'DISPATCH_PROTOCOL.md').unlink()
+        called = []
+        self.run_task(lambda session: called.append(1))
+        self.assertEqual(called, [])
+        self.assertEqual(self.task(task_id)['status'], 'blocked')
+        self.assertEqual(json.loads(self.task(task_id)['result'])['reason'], 'policy_drift')
+        self.assertEqual(self.db.execute('SELECT count(*) FROM call_attempts WHERE task_id=?', (task_id,)).fetchone()[0], 0)
+
+    def test_drift_during_run_and_before_review_blocks_acceptance(self):
+        box, card = self.prepare()
+        task_id = self.submit(box, card)['after']['id']
+        path = self.rules_dir / 'DEVELOPMENT_CONSTITUTION.md'
+        original = path.read_bytes()
+        def driver(session):
+            path.write_text('drift')
+            with self.assertRaises(development.DevError) as caught:
+                session.dispatch('read', {'file_id': WRITE}, 'after-drift')
+            self.assertEqual(caught.exception.code, 'policy_drift')
+        self.run_task(driver)
+        self.assertNotEqual(self.task(task_id)['status'], 'succeeded')
+        self.assertEqual(self.db.execute('SELECT count(*) FROM dot_dev_evidence WHERE task_id=?', (task_id,)).fetchone()[0], 0)
+        path.write_bytes(original)
+        row, box = self.request(event_id='ev-dev-review')
+        spec = self.make_spec(authorization={'ref': 'chat-dm:ev-dev-review', 'branch': str(row['branch']), 'event_id': 'ev-dev-review'})
+        card = development.prepare_card(self.home, self.state, self.owner, 'main', spec)
+        task_id = self.submit(box, card)['after']['id']
+        self.run_task(make_driver(self.baseline_text, self.fixed_text))
+        digest = self.db.execute('SELECT candidate_digest FROM dot_dev_evidence WHERE task_id=?', (task_id,)).fetchone()[0]
+        path.write_text('drift again')
+        with self.assertRaises(development.DevError) as caught:
+            development.review(self.home, self.state, task_id, digest, reviewer='dot-independent', runner=self.runner)
+        self.assertEqual(caught.exception.code, 'policy_drift')
+        self.assertEqual(self.task(task_id)['status'], 'needs_review')
+
+
 class ApprovalFlowTests(DevelopmentBase):
     confirm = 'development'
 
@@ -668,7 +778,7 @@ class GatewayTests(DevelopmentBase):
         with self.assertRaises(development.DevError) as caught:
             development.check_routes(card, time.time())
         self.assertEqual(caught.exception.code, 'route_unapproved')
-        route = {'id': 'scnet', 'model': 'scnet-max', 'billing': 'free',
+        route = {'id': 'scnet', 'model': 'scnet-max', 'base_url': 'https://example.invalid/v1', 'billing': 'free',
                  'proof_digest': 'f' * 64, 'proof_expires': int(time.time()) + 60}
         card['routes'] = [dict(route)]
         self.assertEqual(development.check_routes(card, time.time())['model'], 'scnet-max')
@@ -677,9 +787,25 @@ class GatewayTests(DevelopmentBase):
             development.check_routes(card, time.time())
         self.assertEqual(caught.exception.code, 'route_proof_expired')
 
+    def test_route_proof_binds_endpoint_and_expires(self):
+        card = self.card()
+        route = {'id': 'approved', 'model': 'model-a', 'base_url': 'https://example.invalid/v1',
+                 'billing': 'free', 'proof_digest': 'f' * 64, 'proof_expires': int(time.time()) + 60}
+        card['routes'] = [route]
+        (self.rules_dir / 'route-proofs.json').write_text(json.dumps([route]))
+        matching = {'model': 'model-a', 'base_url': route['base_url'], 'billing': 'free'}
+        self.assertEqual(development.check_routes(card, time.time(), home=self.home, routing=matching), route)
+        with self.assertRaises(development.DevError) as caught:
+            development.check_routes(card, time.time(), home=self.home,
+                                     routing=dict(matching, base_url='https://other.invalid/v1'))
+        self.assertEqual(caught.exception.code, 'route_unapproved')
+        (self.rules_dir / 'route-proofs.json').write_text('[]')
+        with self.assertRaises(development.DevError):
+            development.check_routes(card, time.time(), home=self.home, routing=matching)
+
     def test_gateway_limits_and_response_checks(self):
         card = self.card()
-        route = {'id': 'scnet', 'model': 'scnet-max', 'billing': 'free',
+        route = {'id': 'scnet', 'model': 'scnet-max', 'base_url': 'https://example.invalid/v1', 'billing': 'free',
                  'proof_digest': 'f' * 64, 'proof_expires': int(time.time()) + 60}
         card['budget']['requests'] = 2
         card['budget']['tokens'] = 100

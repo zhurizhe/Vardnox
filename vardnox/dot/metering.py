@@ -34,6 +34,10 @@ class MeteredConfig(dict):
     def __init__(self, config, token):
         super().__init__(config)
         self.meter_credential = token
+        self.meter_server = None
+
+    def halted(self):
+        return self.meter_server.halt_reason if self.meter_server is not None else None
 
 
 def _tokens(value):
@@ -166,6 +170,36 @@ class _Handler(BaseHTTPRequestHandler):
             if srv.closed:
                 self.send_error(410)
                 return
+            if srv.halt_reason:
+                self.send_error(429)
+                return
+            if srv.guard is not None:
+                try:
+                    srv.guard()
+                except (ValueError, NativeError, OSError):
+                    srv.halt_reason = 'policy_drift'
+                    self.send_error(403)
+                    return
+            if srv.max_tokens is not None:
+                if srv.active:
+                    self.send_error(409)
+                    return
+                # Reserve conservatively based on serialized input bytes plus
+                # framing allowance, before issuing the provider request. The
+                # observed receipt is still the authoritative usage evidence.
+                input_bound = len(body) + 2048
+                remaining = srv.max_tokens - srv.tokens - input_bound
+                if remaining <= 0:
+                    srv.halt_reason = 'token_limit'
+                    self.send_error(429)
+                    return
+                requested = payload.get('max_output_tokens', 32768)
+                if type(requested) is not int or requested <= 0:
+                    self.send_error(400)
+                    return
+                payload['max_output_tokens'] = min(requested, remaining)
+                body = json.dumps(payload, ensure_ascii=False, allow_nan=False,
+                                  separators=(',', ':')).encode('utf-8')
             if srv.max_requests is not None and srv.requests >= srv.max_requests:
                 self.send_error(429)
                 return
@@ -185,6 +219,20 @@ class _Handler(BaseHTTPRequestHandler):
 
         def finish(kind, result=None):
             nonlocal finished
+            if srv.max_tokens is not None:
+                response_id, inp, out = _receipt(result)
+                with srv.lock:
+                    if inp is not None and out is not None:
+                        srv.tokens += inp + out
+                    if status == 429:
+                        srv.halt_reason = 'rate_limit'
+                    elif kind != 'completed' or response_id is None or inp is None or out is None:
+                        srv.halt_reason = 'usage_unknown'
+                    elif not isinstance(result, dict) or result.get('model') != srv.route['model']:
+                        srv.halt_reason = 'response_mismatch'
+                        kind = 'unknown'
+                    elif srv.tokens > srv.max_tokens:
+                        srv.halt_reason = 'token_limit'
             srv.ledger.finish(request_id, kind, status, result)
             finished = True
 
@@ -212,6 +260,9 @@ class _Handler(BaseHTTPRequestHandler):
                     finish('completed' if isinstance(result, dict) and result.get('status') == 'completed' else 'unknown', result)
                 else:
                     finish('http_error')
+                if srv.max_tokens is not None and srv.halt_reason and 200 <= status < 300:
+                    self.send_error(502)
+                    return
                 self.send_response(status)
                 self.send_header('Content-Type', ctype)
                 self.send_header('Content-Length', str(len(raw)))
@@ -256,6 +307,8 @@ class _Handler(BaseHTTPRequestHandler):
                                 # Commit before relaying terminal evidence; Codex may
                                 # close immediately, or the worker may be interrupted.
                                 finish(kind, result)
+                                if srv.max_tokens is not None and srv.halt_reason:
+                                    return
                     data = []
                     event_bytes = 0
                 self.wfile.write(line)
@@ -277,7 +330,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 @contextmanager
 def transport(state, config, role, attempt_id, timeout, *, inbox_id=None, task_id=None, run_id=None,
-              max_requests=None):
+              max_requests=None, max_tokens=None, guard=None):
     """Per-attempt authenticated loopback; credentials stay in trusted process."""
     routing = native.route(config)
     ledger = Ledger(state.database, role, attempt_id, routing['model'],
@@ -287,9 +340,11 @@ def transport(state, config, role, attempt_id, timeout, *, inbox_id=None, task_i
     srv.token, srv.timeout = secrets.token_urlsafe(32), max(1, float(timeout))
     srv.lock, srv.active, srv.closed = threading.Lock(), set(), False
     srv.max_requests, srv.requests = max_requests, 0
+    srv.max_tokens, srv.tokens, srv.guard, srv.halt_reason = max_tokens, 0, guard, None
     thread = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
     thread.start()
     local_config = MeteredConfig(config, srv.token)
+    local_config.meter_server = srv
     local_config['dot'] = {**config['dot'], 'base_url': f'http://127.0.0.1:{srv.server_port}/v1',
                            'billing': 'local'}
     try:

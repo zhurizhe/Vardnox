@@ -384,11 +384,11 @@ class Management:
             if old:
                 if old['digest'] != digest or old['task_id'] != run['task_id']:
                     raise ValueError('effect_conflict')
-                return dict(old)
+                return dict(old, created_new=False)
             db.execute("""INSERT INTO dot_effects(business_key,run_id,task_id,digest,intent,status,created,updated)
                 VALUES(?,?,?,?,?,'intended',?,?)""",
                        (business_key, run['id'], run['task_id'], digest, intent, now, now))
-            return dict(business_key=business_key, status='intended', digest=digest)
+            return dict(business_key=business_key, status='intended', digest=digest, created_new=True)
 
     def complete_effect(self, run, business_key, digest, receipt, *, status='done',
                         error_code=None, now=None):
@@ -495,6 +495,9 @@ class Management:
         task_id = run['task_id']
         job = operations.task_record(db, task_id)
         source = source_for(db, task_id)
+        if job and job.get('queue_role') == 'development' and status == 'needs_review':
+            db.execute("UPDATE dot_dev_workspaces SET status='isolated',updated=? WHERE task_id=? AND status!='isolated'",
+                       (now, task_id))
         db.execute('UPDATE tasks SET status=?,result=?,error_code=?,finished=? WHERE id=?',
                    (status, text, code, now, task_id))
         db.execute("""UPDATE dot_runs SET status=?,result=?,error_code=?,closed=?,finished=?,

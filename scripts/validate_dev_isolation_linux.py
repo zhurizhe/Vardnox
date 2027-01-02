@@ -105,6 +105,7 @@ except Exception as exc:
     print('FSIZE-BLOCKED', type(exc).__name__, flush=True)
     sys.exit(4)
 ''',
+    'probe_disk.py': "import os, sys\nwritten = 0\ntry:\n    for i in range(16):\n        with open('/tmp/part-%d.bin' % i, 'wb') as f:\n            f.write(b'x' * 1024 * 1024)\n        written += 1\nexcept OSError:\n    print('DISK-BLOCKED', written, flush=True)\n    sys.exit(4)\nprint('DISK-NOT-BOUNDED', written)\n",
     'probe_disconnect.py': '''import os, time
 print('PROBE-DISCONNECT', os.getpid(), flush=True)
 time.sleep(120)
@@ -208,7 +209,7 @@ def main():
         res = run('probe_output.py')
         report['output_cap'] = {'exit': res['exit'], 'truncated': res['truncated'],
                                 'stdout_len': len(res['stdout']), 'stderr_len': len(res['stderr'])}
-        assert res['truncated'] is True and len(res['stdout']) <= 65536 and len(res['stderr']) <= 65536
+        assert res['truncated'] is True and len(res['stdout'].encode()) + len(res['stderr'].encode()) <= 65536
 
         # 4. CPU limit (RLIMIT_CPU = cpu * wall_seconds = 3s; wall timeout 10s)
         started = time.monotonic()
@@ -235,6 +236,11 @@ def main():
         report['fsize_limit'] = {'exit': res['exit'], 'signal': res['signal'],
                                  'stdout': res['stdout'].strip()}
         assert res['signal'] == 25 or res['exit'] == 4, res
+
+        # 7b. aggregate temporary filesystem limit, not just one file.
+        res = run('probe_disk.py', {'disk_mb': 8})
+        report['disk_total_limit'] = {'exit': res['exit'], 'stdout': res['stdout'].strip()}
+        assert res['exit'] == 4 and 'DISK-BLOCKED' in res['stdout'], res
 
         # 8. legitimate control: runs and sees the projected source only
         res = run('probe_ok.py', files={'vardnox/core/publish.py': b'# baseline\n'})

@@ -42,6 +42,8 @@ def main():
     parser.add_argument('--home', required=True)
     parser.add_argument('--mirror', required=True)
     parser.add_argument('--fixture', required=True)
+    parser.add_argument('--review-decision', choices=['accepted', 'rejected'], help='Trusted operator decision, not model self-report; omit for replay only')
+    parser.add_argument('--rules-dir', required=True, help='Trusted private directory with approved originals and manifest.json')
     parser.add_argument('--runner-socket', default='/run/vardnox-dev/runner.sock')
     parser.add_argument('--runner-uid', type=int, default=994)
     parser.add_argument('--python', default='/usr/bin/python3.12')
@@ -53,6 +55,14 @@ def main():
     parser.add_argument('--tokens', type=int, default=5000000)
     args = parser.parse_args()
 
+    proof_records = json.loads((Path(args.rules_dir) / 'route-proofs.json').read_text())
+    approved = [record for record in proof_records
+                if record.get('id') == args.model and record.get('model') == args.model
+                and record.get('base_url') == args.base_url and record.get('billing') == 'free'
+                and record.get('proof_digest') == sha(PROOF_TEXT.encode())
+                and record.get('proof_expires', 0) > time.time()]
+    if len(approved) != 1:
+        raise SystemExit('approved proof not available; no model call')
     home = Path(args.home).resolve()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -69,6 +79,7 @@ permissions = ["tasks", "schedules", "development"]
 enabled = true
 runner_socket = "{args.runner_socket}"
 runner_uid = {args.runner_uid}
+rules_dir = {json.dumps(str(Path(args.rules_dir).resolve()))}
 [harness]
 name = "codex"
 executable = "/home/vardnox/.local/bin/codex"
@@ -129,8 +140,7 @@ daily_call_limit = 20
                        'tokens': args.tokens, 'cost_limit': 0},
             'rules': [{'id': name, 'version': version, 'sha256': digest}
                       for name, (version, digest) in RULE_HASHES.items()],
-            'routes': [{'id': args.model, 'model': args.model, 'billing': 'free',
-                        'proof_digest': sha(PROOF_TEXT.encode()), 'proof_expires': int(time.time()) + 7 * 86400}],
+            'routes': approved,
             'reviewer': 'dot-independent',
         }
         card = development.prepare_card(home, state, request['owner'], 'main', spec)
@@ -165,7 +175,7 @@ daily_call_limit = 20
                                              'observed_input_tokens', 'observed_output_tokens')}
         if row['status'] == 'needs_review' and evidence is not None:
             review = development.review(home, state, task_id, evidence['candidate_digest'],
-                                        reviewer='dot-independent')
+                                        reviewer='dot-independent', decision=args.review_decision)
             summary['review'] = {'decision': review['decision'], 'replay_ok': review['replay_ok'],
                                  'receipt': review['receipt']}
             final = dict(state.db.execute('SELECT status,error_code FROM tasks WHERE id=?', (task_id,)).fetchone())

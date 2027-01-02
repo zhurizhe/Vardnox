@@ -34,9 +34,11 @@ class Provider(BaseHTTPRequestHandler):
         if response:
             self.wfile.write(response)
 
-def event(response_id, usage):
+def event(response_id, usage, model=None):
     e = {'type': 'response.completed', 'response': {'id': response_id,
          'status': 'completed', 'usage': usage}}
+    if model is not None:
+        e['response']['model'] = model
     return b'event: response.completed\ndata: ' + json.dumps(e).encode() + b'\n\n'
 
 
@@ -115,6 +117,45 @@ class MeteringTests(unittest.TestCase):
         self.assertIsNone(usage['observed_output_tokens'])
         self.assertEqual([r['status'] for r in usage['rows']], ['http_error','usage_unknown','unknown'])
         self.assertEqual(usage['rows'][0]['http_status'], 429)
+
+    def test_strict_transport_revocation_and_unknown_use_stop_before_next_request(self):
+        allowed = [True]
+        def guard():
+            if not allowed[0]:
+                raise ValueError('policy_drift')
+        with metering.transport(self.state, self.config, 'chat', self.attempt, 4,
+                                inbox_id=self.inbox, max_requests=5, max_tokens=100000,
+                                guard=guard) as config:
+            self.api.reply = 200, event('r1', {'input_tokens': 7, 'output_tokens': 3}, model='gpt-5')
+            self.assertEqual(self.request(config)[0], 200)
+            allowed[0] = False
+            self.assertEqual(self.request(config)[0], 403)
+            self.assertEqual(len(self.api.calls), 1)
+        with metering.transport(self.state, self.config, 'chat', self.attempt, 4,
+                                inbox_id=self.inbox, max_requests=5, max_tokens=100000) as config:
+            self.api.reply = 200, event('r2', {}, model='gpt-5')
+            self.assertEqual(self.request(config)[0], 200)
+            self.assertEqual(self.request(config)[0], 429)
+            self.assertEqual(len(self.api.calls), 2)
+        self.assertEqual(self.usage()['upstream']['usage_unknown_requests'], 1)
+
+    def test_strict_transport_model_drift_budget_and_429_no_more_requests(self):
+        with metering.transport(self.state, self.config, 'chat', self.attempt, 4,
+                                inbox_id=self.inbox, max_requests=5, max_tokens=1) as config:
+            self.assertEqual(self.request(config)[0], 429)
+            self.assertEqual(len(self.api.calls), 0)
+        with metering.transport(self.state, self.config, 'chat', self.attempt, 4,
+                                inbox_id=self.inbox, max_requests=5, max_tokens=100000) as config:
+            self.api.reply = 200, event('r3', {'input_tokens': 7, 'output_tokens': 3}, model='other')
+            self.request(config)
+            self.assertEqual(self.request(config)[0], 429)
+            self.assertEqual(len(self.api.calls), 1)
+        with metering.transport(self.state, self.config, 'chat', self.attempt, 4,
+                                inbox_id=self.inbox, max_requests=5, max_tokens=100000) as config:
+            self.api.reply = 429, b''
+            self.assertEqual(self.request(config)[0], 429)
+            self.assertEqual(self.request(config)[0], 429)
+            self.assertEqual(len(self.api.calls), 2)
 
     def test_durable_intent_and_seal_only_one_attempt(self):
         ledger = metering.Ledger(self.state.database,'chat',self.attempt,'gpt-5',inbox_id=self.inbox)
