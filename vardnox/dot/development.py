@@ -315,6 +315,19 @@ def _validate_limits(value, cap):
         _require(_is_int(item) and 0 < item <= cap[key], 'invalid_card')
 
 
+def _valid_free_route(record):
+    # A previously approved private loopback gateway is an equally valid
+    # free route. Reuse the native route parser; never permit plaintext
+    # remote endpoints, credentials, or noncanonical endpoint aliases.
+    from . import native
+    from ..editions.app_server import NativeError
+    try:
+        fields = {k: record[k] for k in ('model', 'base_url', 'billing')}
+        return fields['billing'] == 'free' and native.route({'dot': fields}) == fields
+    except (NativeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def validate_card(card):
     """Strict structural validation; used before sealing and before every use."""
     _require(isinstance(card, dict) and set(card) == _CARD_KEYS, 'invalid_card')
@@ -389,8 +402,7 @@ def validate_card(card):
              and all(isinstance(r, dict) and set(r) == {'id', 'model', 'base_url', 'billing', 'proof_digest', 'proof_expires'}
                      and isinstance(r['id'], str) and SAFE_ID.fullmatch(r['id'])
                      and isinstance(r['model'], str) and 0 < len(r['model']) <= 128
-                     and isinstance(r['base_url'], str) and r['base_url'].startswith('https://')
-                     and not any(ch.isspace() for ch in r['base_url']) and r['billing'] == 'free'
+                     and _valid_free_route(r)
                      and isinstance(r['proof_digest'], str) and SHA.fullmatch(r['proof_digest'])
                      and _is_int(r['proof_expires']) for r in routes), 'invalid_card')
     _require(isinstance(card['reviewer'], str) and SAFE_ID.fullmatch(card['reviewer']), 'invalid_card')
@@ -840,6 +852,7 @@ class IsolatedRunner:
         if len(files) > 64 or sum(len(v) for v in files.values()) > 8 * 1024 * 1024:
             raise DevError('snapshot_too_large')
         job = {'type': 'test_job', 'job_nonce': nonce, 'seq': seq, 'command_id': command['id'],
+               'argv': command['argv'],
                'deadline': time.time() + timeout + 10, 'timeout_seconds': timeout, 'limits': limits,
                'files': {rel: base64.b64encode(data).decode() for rel, data in files.items()},
                'checks': {name: base64.b64encode(data).decode() for name, data in checks.items()}}
@@ -1298,7 +1311,7 @@ def check_routes(card, now, *, home=None, routing=None):
     if not routes:
         raise DevError('route_unapproved')
     for route in routes:
-        if route['billing'] != 'free':
+        if not _valid_free_route(route):
             raise DevError('route_unapproved')
         if not _is_int(route['proof_expires']) or route['proof_expires'] <= now:
             raise DevError('route_proof_expired')

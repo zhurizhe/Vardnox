@@ -803,6 +803,25 @@ class GatewayTests(DevelopmentBase):
         with self.assertRaises(development.DevError):
             development.check_routes(card, time.time(), home=self.home, routing=matching)
 
+    def test_loopback_free_gateway_requires_exact_approved_registration(self):
+        route = {'id': 'approved', 'model': 'model-a', 'base_url': 'http://127.0.0.1:17832/v1',
+                 'billing': 'free', 'proof_digest': 'f' * 64, 'proof_expires': int(time.time()) + 60}
+        card = self.card()
+        card['routes'] = [route]
+        development.validate_card(card)
+        (self.rules_dir / 'route-proofs.json').write_text(json.dumps([route]))
+        routing = {k: route[k] for k in ('model', 'base_url', 'billing')}
+        self.assertEqual(development.check_routes(card, time.time(), home=self.home, routing=routing), route)
+        for url in ('http://192.0.2.1/v1', 'http://example.invalid/v1',
+                    'http://user:pass@127.0.0.1:17832/v1', 'http://127.0.0.1:17832/v1?x=1'):
+            with self.subTest(url=url):
+                card['routes'] = [dict(route, base_url=url)]
+                with self.assertRaises(development.DevError):
+                    development.validate_card(card)
+        card['routes'] = [dict(route, base_url='http://127.0.0.1:17833/v1')]
+        with self.assertRaises(development.DevError):
+            development.check_routes(card, time.time(), home=self.home, routing=routing)
+
     def test_gateway_limits_and_response_checks(self):
         card = self.card()
         route = {'id': 'scnet', 'model': 'scnet-max', 'base_url': 'https://example.invalid/v1', 'billing': 'free',
@@ -843,6 +862,22 @@ class GatewayTests(DevelopmentBase):
         with self.assertRaises(development.DevError) as caught:
             development.ModelGateway(card, route, missing_usage).request({})
         self.assertEqual(caught.exception.code, 'usage_unknown')
+
+
+class SupervisorCommandBindingTests(unittest.TestCase):
+    def test_fixed_id_must_match_exact_sealed_argv(self):
+        from vardnox.dot.dev_supervisor import _validate_job, ProtocolError
+        argv = ['/runtime/bin/python3', '-I', '-B', '-S', '/checks/check.py']
+        commands = {'target': {'argv': argv[:-1] + ['/checks/{check}']}}
+        job = {'type': 'test_job', 'job_nonce': 'a' * 32, 'seq': 1, 'command_id': 'target',
+               'timeout_seconds': 5, 'files': {'a.py': 'eA=='}, 'checks': {'check.py': 'eA=='},
+               'argv': argv, 'limits': {'cpu': 1, 'cpu_seconds': 5, 'memory_mb': 128,
+                                       'pids': 32, 'disk_mb': 8, 'output_bytes': 1024}}
+        self.assertEqual(_validate_job(job, commands), job)
+        for wrong in (None, argv + ['different_test'], argv[:-1] + ['/checks/other.py']):
+            with self.subTest(wrong=wrong):
+                with self.assertRaisesRegex(ProtocolError, 'command_argv_mismatch'):
+                    _validate_job(dict(job, argv=wrong), commands)
 
 
 class RecoveryAndSchemaTests(DevelopmentBase):

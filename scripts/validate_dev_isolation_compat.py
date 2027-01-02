@@ -32,7 +32,7 @@ def main():
                 ready = json.loads(stream.readline())
                 assert ready['ok'] and ready['runner_uid'] == args.runner_uid, ready
                 send({'type': 'test_job', 'job_nonce': secrets.token_hex(16), 'seq': 1,
-                      'command_id': 'probe', 'files': {'vardnox/core/publish.py': b64('# baseline\n')},
+                      'command_id': 'probe', 'argv': ['/runtime/bin/python3', '-I', '-B', '-S', '/checks/' + name], 'files': {'vardnox/core/publish.py': b64('# baseline\n')},
                       'checks': {name: b64(PROBES[name])},
                       'limits': {'cpu': 1, 'cpu_seconds': cpu, 'memory_mb': 128,
                                  'pids': 32, 'disk_mb': disk, 'output_bytes': output},

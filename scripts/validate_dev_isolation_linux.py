@@ -186,7 +186,7 @@ def main():
         def run(name, sandbox_over=None, files=None, command='probe'):
             card = {'checks': {name: digests[name]}, 'sandbox': sandbox(**{**(sandbox_over or {})})}
             payload = files if files is not None else {'vardnox/core/publish.py': b'# baseline\n'}
-            result = runner.run(card, {'id': command}, payload)
+            result = runner.run(card, {'id': command, 'argv': ['/runtime/bin/python3', '-I', '-B', '-S', '/checks/' + name]}, payload)
             return result
 
         # 1. isolation probe: network, host home, supervisor socket, read-only source
@@ -289,6 +289,7 @@ def main():
         # 10. concurrent second connection during a running job is refused as busy
         import base64
         job = {'type': 'test_job', 'job_nonce': 'b' * 32, 'seq': 2, 'command_id': 'probe',
+               'argv': ['/runtime/bin/python3', '-I', '-B', '-S', '/checks/probe_disconnect.py'],
                'deadline': time.time() + 60, 'timeout_seconds': 20,
                'limits': {'cpu': 1, 'cpu_seconds': 20, 'memory_mb': 128, 'pids': 32,
                           'disk_mb': 8, 'output_bytes': 4096},

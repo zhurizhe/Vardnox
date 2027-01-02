@@ -148,12 +148,7 @@ class Supervisor:
             chk.mkdir(mode=0o755)
             self._write_tree(src, files)
             self._write_tree(chk, checks)
-            argv = list(command['argv'])
-            if any('{check}' in item for item in argv):
-                if len(checks) != 1:
-                    raise ProtocolError('check_placeholder_ambiguous')
-                name = next(iter(checks))
-                argv = [item.replace('{check}', name) for item in argv]
+            argv = _registered_argv(command, checks)
             bwrap = [
                 self.bwrap, '--die-with-parent', '--new-session', '--unshare-all', '--cap-drop', 'ALL',
                 '--proc', '/proc', '--dev', '/dev',
@@ -316,6 +311,16 @@ def _recv(conn, buffer):
         buffer.extend(chunk)
 
 
+def _registered_argv(command, checks):
+    argv = list(command['argv'])
+    if any('{check}' in item for item in argv):
+        if len(checks) != 1:
+            raise ProtocolError('check_placeholder_ambiguous')
+        name = next(iter(checks))
+        argv = [item.replace('{check}', name) for item in argv]
+    return argv
+
+
 def _validate_job(job, commands):
     if job.get('type') != 'test_job':
         raise ProtocolError('invalid_type')
@@ -356,6 +361,10 @@ def _validate_job(job, commands):
             raise ProtocolError('invalid_checks') from None
         if len(raw) > MAX_FILE_BYTES:
             raise ProtocolError('check_too_large')
+    # An ID alone is insufficient: the sealed task card and the fixed
+    # supervisor catalog must describe the same test command.
+    if job.get('argv') != _registered_argv(commands[job['command_id']], checks):
+        raise ProtocolError('command_argv_mismatch')
     limits = job.get('limits')
     if not isinstance(limits, dict) or set(limits) != {'cpu', 'cpu_seconds', 'memory_mb', 'pids', 'disk_mb', 'output_bytes'}:
         raise ProtocolError('invalid_limits')
