@@ -84,15 +84,20 @@ class Supervisor:
         self.bwrap = config.get('bwrap', '/usr/bin/bwrap')
         self.python = config.get('python', '/usr/bin/python3')
         self.python_lib = config.get('python_lib', '/usr/lib/python3.12')
-        # An unbounded tmpfs or per-file RLIMIT_FSIZE is not a task disk
-        # quota. Refuse old bubblewrap versions instead of mounting host disk.
+        # Prefer bubblewrap's native size option. Older versions use a
+        # per-process private user/mount namespace with a kernel-sized tmpfs.
+        # Never fall back to an unbounded tmpfs or a writable host directory.
         try:
             help_result = subprocess.run([self.bwrap, '--help'], stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, timeout=5, check=True)
         except (OSError, subprocess.SubprocessError):
             raise ProtocolError('isolation_unavailable') from None
-        if b'--size ' not in help_result.stdout:
-            raise ProtocolError('aggregate_disk_limit_unavailable')
+        self.native_tmpfs = b'--size ' in help_result.stdout
+        if not self.native_tmpfs:
+            # Fixed system executables; no shell or mount command from the job.
+            for executable in ('/usr/bin/unshare', '/usr/bin/mount', '/usr/bin/env', '/bin/sh'):
+                if not os.path.isfile(executable) or not os.access(executable, os.X_OK):
+                    raise ProtocolError('aggregate_disk_limit_unavailable')
         self.busy = threading.Lock()
         self.stop = False
 
@@ -152,9 +157,29 @@ class Supervisor:
             bwrap = [
                 self.bwrap, '--die-with-parent', '--new-session', '--unshare-all', '--cap-drop', 'ALL',
                 '--proc', '/proc', '--dev', '/dev',
-                '--size', str(int(limits['disk_mb']) * 1024 * 1024), '--tmpfs', '/tmp',
-                '--dir', '/tmp/home',
             ]
+            scratch_bytes = str(int(limits['disk_mb']) * 1024 * 1024)
+            launcher = []
+            if self.native_tmpfs:
+                bwrap += ['--size', scratch_bytes, '--tmpfs', '/tmp']
+            else:
+                scratch = sandbox / 'scratch'
+                scratch.mkdir(mode=0o700)
+                # The outer namespace maps only the supervisor's non-root uid
+                # to namespace root. Its mounts are private and disappear with
+                # the process tree. The inner bwrap still drops all capabilities.
+                # Positional arguments may not become shell source. A failed
+                # mount exits before bwrap can bind the empty host directory.
+                launcher = [
+                    '/usr/bin/unshare', '--user', '--map-root-user', '--mount',
+                    '--propagation', 'private', '/bin/sh', '-c',
+                    'set -eu; /usr/bin/mount -t tmpfs -o '
+                    '"size=$2,nosuid,nodev,noexec,mode=0700" tmpfs "$1"; '
+                    'shift 2; exec /usr/bin/env -i "$@"',
+                    'vardnox-tmpfs', str(scratch), scratch_bytes,
+                ]
+                bwrap += ['--bind', str(scratch), '/tmp']
+            bwrap += ['--dir', '/tmp/home']
             # No broad /usr bind (it includes /usr/local production code).
             # Only system libraries and the pre-registered interpreter/libs.
             for lib in ('/usr/lib', '/usr/lib64'):
@@ -170,12 +195,15 @@ class Supervisor:
             bwrap += [
                 '--ro-bind', self.python, '/runtime/bin/python3',
                 '--ro-bind', str(chk), '/checks', '--ro-bind', str(src), '/src',
+                # Root and /dev are themselves writable tmpfs mounts unless
+                # made read-only; otherwise they bypass the /tmp aggregate cap.
+                '--remount-ro', '/proc', '--remount-ro', '/dev', '--remount-ro', '/',
                 '--chdir', '/src',
-                '--clearenv', '--setenv', 'PATH', '/runtime/bin', '--setenv', 'LANG', 'C.UTF-8',
+                '--setenv', 'PATH', '/runtime/bin', '--setenv', 'LANG', 'C.UTF-8',
                 '--setenv', 'LC_ALL', 'C.UTF-8', '--setenv', 'HOME', '/tmp/home',
                 '--setenv', 'TMPDIR', '/tmp', '--',
             ]
-            proc = subprocess.Popen(bwrap + argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            proc = subprocess.Popen(launcher + bwrap + argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, env={},
                                     start_new_session=True, preexec_fn=self._limits_fn(limits, timeout))
             started = time.monotonic()

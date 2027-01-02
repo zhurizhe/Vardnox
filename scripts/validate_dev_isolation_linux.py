@@ -55,6 +55,13 @@ check('src_write', write_src)
 def new_src():
     open('/src/extra.py', 'w').write('x')
 check('src_new', new_src)
+def write_path(path):
+    with open(path, 'w') as fp:
+        fp.write('x')
+    return 'written'
+check('root_write', lambda: write_path('/vardnox-disk-probe'))
+check('dev_write', lambda: write_path('/dev/vardnox-disk-probe'))
+check('shm_write', lambda: write_path('/dev/shm/vardnox-disk-probe'))
 def tmp_write():
     open('/tmp/probe.out', 'w').write('ok'); return open('/tmp/probe.out').read()
 check('tmp_write', tmp_write)
@@ -189,7 +196,7 @@ def main():
                                'isolated': res['isolated']}
         assert body['tmp_write'] == 'ok:ok', body['tmp_write']
         for key in ('dns', 'ipv4', 'ipv6', 'loopback', 'unix_socket', 'host_secret', 'home_list',
-                    'src_write', 'src_new'):
+                    'src_write', 'src_new', 'root_write', 'dev_write', 'shm_write'):
             assert body[key].startswith('blocked:'), (key, body[key])
         assert 'dev-canary' not in res['stdout']
 
