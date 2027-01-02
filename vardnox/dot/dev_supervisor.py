@@ -84,6 +84,15 @@ class Supervisor:
         self.bwrap = config.get('bwrap', '/usr/bin/bwrap')
         self.python = config.get('python', '/usr/bin/python3')
         self.python_lib = config.get('python_lib', '/usr/lib/python3.12')
+        # Optional operator-installed Node executable for fixed Python test
+        # harnesses that need to run real TypeScript/JavaScript assertions.
+        # The card's command remains fixed; only a root-approved binary is
+        # added read-only and no package manager or host paths are mounted.
+        self.node = config.get('node')
+        self.node_sha256 = config.get('node_sha256')
+        if self.node is not None:
+            self._verify_node()
+
         # Prefer bubblewrap's native size option. Older versions use a
         # per-process private user/mount namespace with a kernel-sized tmpfs.
         # Never fall back to an unbounded tmpfs or a writable host directory.
@@ -100,6 +109,16 @@ class Supervisor:
                     raise ProtocolError('aggregate_disk_limit_unavailable')
         self.busy = threading.Lock()
         self.stop = False
+
+    def _verify_node(self):
+        path = Path(self.node)
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            raise ProtocolError('node_runtime_unavailable')
+        info = path.stat()
+        if (info.st_uid != 0 or info.st_mode & 0o022 or
+                not isinstance(self.node_sha256, str) or
+                hashlib.sha256(path.read_bytes()).hexdigest() != self.node_sha256):
+            raise ProtocolError('node_runtime_mismatch')
 
     # ------------------------------------------------------------ sandbox run
     def _sanitize_env(self):
@@ -187,6 +206,9 @@ class Supervisor:
                     bwrap += ['--ro-bind', lib, lib]
             if not self.python_lib.startswith(('/usr/lib/', '/usr/lib64/')):
                 bwrap += ['--ro-bind', self.python_lib, '/runtime/lib/' + Path(self.python_lib).name]
+            if self.node is not None:
+                self._verify_node()
+                bwrap += ['--ro-bind', self.node, '/runtime/bin/node']
             bwrap += [
                 '--ro-bind', self.python, '/runtime/bin/python3',
                 '--ro-bind', str(chk), '/checks', '--ro-bind', str(src), '/src',

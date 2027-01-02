@@ -880,6 +880,20 @@ class GatewayTests(DevelopmentBase):
 
 
 class SupervisorCommandBindingTests(unittest.TestCase):
+    def test_node_binary_must_be_verified_by_operator(self):
+        from vardnox.dot.dev_supervisor import Supervisor, ProtocolError
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'node'
+            path.write_bytes(b'fixture')
+            path.chmod(0o555)
+            runner = Supervisor.__new__(Supervisor)
+            runner.node = str(path)
+            runner.node_sha256 = _sha(path.read_bytes())
+            runner.node_sha256 = '0'*64
+            with self.assertRaises(ProtocolError):
+                runner._verify_node()
+
     def test_fixed_id_must_match_exact_sealed_argv(self):
         from vardnox.dot.dev_supervisor import _validate_job, ProtocolError
         argv = ['/runtime/bin/python3', '-I', '-B', '-S', '/checks/check.py']
