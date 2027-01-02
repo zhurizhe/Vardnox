@@ -163,6 +163,108 @@ def migrate_v10(db):
     db.execute("PRAGMA user_version=10")
 
 
+def _table_sql(db, table):
+    row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+    if row is None:
+        raise RuntimeError('missing table ' + table)
+    return row[0]
+
+
+def _replace_check(db, table, old, new):
+    """Rebuild one table with a widened CHECK, preserving rows, ids and indexes."""
+    sql = _table_sql(db, table)
+    if new in sql:
+        return
+    if old not in sql:
+        raise RuntimeError('unexpected schema for ' + table)
+    indexes = [r[0] for r in db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (table,))]
+    columns = [r[1] for r in db.execute(f'PRAGMA table_info("{table}")')]
+    col_list = ','.join('"' + name + '"' for name in columns)
+    before = db.execute(f"SELECT count(*) FROM \"{table}\"").fetchone()[0]
+    old_name = '__old_' + table
+    for statement in indexes:
+        name = statement.split(' ON ')[0].split('INDEX ')[-1].strip().strip('"')
+        db.execute(f'DROP INDEX IF EXISTS "{name}"')
+    db.execute(f'ALTER TABLE "{table}" RENAME TO "{old_name}"')
+    db.execute(sql.replace(old, new))
+    db.execute(f'INSERT INTO "{table}"({col_list}) SELECT {col_list} FROM "{old_name}"')
+    db.execute(f'DROP TABLE "{old_name}"')
+    for statement in indexes:
+        db.execute(statement)
+    after = db.execute(f"SELECT count(*) FROM \"{table}\"").fetchone()[0]
+    if before != after:
+        raise RuntimeError('row count changed during schema upgrade: ' + table)
+
+
+def migrate_v11(db):
+    """Restricted development executor: third role queue, cards, workspaces, evidence."""
+    _replace_check(db, 'tasks',
+                   "CHECK(queue_role IN ('research','chat'))",
+                   "CHECK(queue_role IN ('research','chat','development'))")
+    _replace_check(db, 'dot_upstream_requests',
+                   "CHECK(role IN ('chat','research'))",
+                   "CHECK(role IN ('chat','research','development'))")
+    _replace_check(db, 'dot_upstream_requests',
+                   "OR (role='research' AND inbox_id IS NULL AND task_id IS NOT NULL)",
+                   "OR (role IN ('research','development') AND inbox_id IS NULL AND task_id IS NOT NULL)")
+    statements = (
+        """CREATE TABLE IF NOT EXISTS dot_dev_repos(repo_id TEXT PRIMARY KEY, mirror_path TEXT NOT NULL,
+           commit_sha TEXT NOT NULL, tree_sha TEXT NOT NULL, source_commit TEXT,
+           registered REAL NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS dot_dev_cards(spec_id TEXT NOT NULL, revision INTEGER NOT NULL,
+           owner TEXT NOT NULL, scope TEXT NOT NULL, digest TEXT NOT NULL, card TEXT NOT NULL,
+           preview_digest TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL,
+           status TEXT NOT NULL DEFAULT 'prepared' CHECK(status IN ('prepared','consumed','expired')),
+           consumed_task INTEGER, PRIMARY KEY(spec_id, revision))""",
+        """CREATE TABLE IF NOT EXISTS dot_dev_defs(task_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+           spec_id TEXT NOT NULL, spec_digest TEXT NOT NULL, card TEXT NOT NULL,
+           workspace_id TEXT NOT NULL, branch TEXT NOT NULL, repo_id TEXT NOT NULL,
+           commit_sha TEXT NOT NULL, tree_sha TEXT NOT NULL, approval_ref INTEGER,
+           created REAL NOT NULL, PRIMARY KEY(task_id, revision))""",
+        """CREATE TABLE IF NOT EXISTS dot_dev_workspaces(workspace_id TEXT PRIMARY KEY, task_id INTEGER,
+           spec_digest TEXT, repo_id TEXT NOT NULL, commit_sha TEXT NOT NULL, branch TEXT NOT NULL,
+           path TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'reserved'
+           CHECK(status IN ('reserved','prepared','sealed','isolated','cleaned')),
+           created REAL NOT NULL, updated REAL NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS dot_dev_blobs(digest TEXT PRIMARY KEY, content BLOB NOT NULL,
+           size INTEGER NOT NULL, created REAL NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS dot_dev_checks(name TEXT NOT NULL, digest TEXT NOT NULL,
+           path TEXT NOT NULL, registered REAL NOT NULL, PRIMARY KEY(name,digest))""",
+        """CREATE TABLE IF NOT EXISTS dot_dev_evidence(run_id INTEGER NOT NULL, candidate_digest TEXT NOT NULL,
+           task_id INTEGER NOT NULL, baseline_commit TEXT NOT NULL, baseline_tree TEXT NOT NULL,
+           manifest TEXT NOT NULL, diff TEXT NOT NULL, diff_digest TEXT NOT NULL,
+           commands TEXT NOT NULL, report TEXT NOT NULL, sealed REAL NOT NULL,
+           PRIMARY KEY(run_id, candidate_digest))""",
+        """CREATE TABLE IF NOT EXISTS dot_dev_reviews(id INTEGER PRIMARY KEY AUTOINCREMENT,
+           task_id INTEGER NOT NULL, candidate_digest TEXT NOT NULL, reviewer TEXT NOT NULL,
+           decision TEXT NOT NULL CHECK(decision IN ('accepted','rejected')),
+           reason TEXT, receipt TEXT NOT NULL, created REAL NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS dev_policy_state(id INTEGER PRIMARY KEY CHECK(id=1),
+           failure_count INTEGER NOT NULL DEFAULT 0, last_failure_task_id INTEGER,
+           pause_reason TEXT, pause_task_id INTEGER, clock_paused INTEGER NOT NULL DEFAULT 0,
+           last_day TEXT, failure_threshold INTEGER NOT NULL DEFAULT 3,
+           daily_call_limit INTEGER NOT NULL DEFAULT 10)""",
+        "INSERT OR IGNORE INTO dev_policy_state(id) VALUES(1)",
+        """CREATE TABLE IF NOT EXISTS dev_policy_days(day TEXT PRIMARY KEY, used INTEGER NOT NULL DEFAULT 0,
+           exhaustion_recorded INTEGER NOT NULL DEFAULT 0)""",
+        """CREATE TABLE IF NOT EXISTS dev_policy_events(id INTEGER PRIMARY KEY AUTOINCREMENT,
+           utc_time TEXT NOT NULL, type TEXT NOT NULL, task_id INTEGER, schedule_id INTEGER,
+           error_code TEXT, count INTEGER, limit_value INTEGER, reason TEXT NOT NULL,
+           hint TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS dev_model_cooldowns(pool_key TEXT PRIMARY KEY, until REAL,
+           reason TEXT NOT NULL, updated REAL NOT NULL)""",
+    )
+    columns = {r[1] for r in db.execute('PRAGMA table_info(dot_approvals)')}
+    if 'preview_delivery' not in columns:
+        db.execute("ALTER TABLE dot_approvals ADD COLUMN preview_delivery INTEGER")
+    if 'preview_digest' not in columns:
+        db.execute("ALTER TABLE dot_approvals ADD COLUMN preview_digest TEXT")
+    for sql in statements:
+        db.execute(sql)
+    db.execute("PRAGMA user_version=11")
+
+
 def owner_key(binding, channel):
     if len(binding) != 4 or not all(isinstance(s, str) and s for s in (*binding, channel)):
         raise ValueError("invalid binding")

@@ -138,6 +138,6 @@ class MeteringTests(unittest.TestCase):
         self.state.db.execute('DROP TABLE dot_upstream_requests')
         self.state.db.execute('PRAGMA user_version=9')
         with closing(State(self.home).db) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 10)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 11)
             self.assertEqual(db.execute('SELECT count(*) FROM dot_attempts').fetchone()[0], 1)
             self.assertIsNone(metering.summarize(db, inbox_id=self.inbox))

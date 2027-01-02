@@ -13,7 +13,7 @@ import time
 from ..core.policy import Policy, utc_day
 from ..core.governance import execution_timeout, read_config
 from ..editions.app_server import NativeError
-from . import assets, budget, executors, management as mgmt, metering, native, operations, store
+from . import assets, budget, development, executors, management as mgmt, metering, native, operations, store
 
 
 def _source(state, task_id):
@@ -294,13 +294,18 @@ def process_one(home, state, *, generation=None, stop=None, executors=None):
             manager.set_task(generation, job['id'], time.time() + ctx.timeout, 'starting')
         try:
             from .scripts import run_background
-            executor = {'harness': run_native, 'script': run_background, **(executors or {})}.get(job['execution_mode'])
+            executor = {'harness': run_native, 'script': run_background,
+                        'development': development.run_background, **(executors or {})}.get(job['execution_mode'])
             if executor is None:
                 raise NativeError('execution_mode_unavailable')
             ctx.check()
-            if job['execution_mode'] != 'harness':
+            if job['execution_mode'] not in ('harness', 'development'):
                 manager.mark_stage(run, 'starting')
             result = executor(ctx)
+            if getattr(ctx, 'dev_handled', False):
+                # Development runs close themselves (blocked, failed or candidate
+                # sealed for review); they never finish as success here.
+                return job['id']
             if not ctx.closed:
                 raise NativeError('needs_review')
             # Completion can win a cancellation race. Preserve the observed result

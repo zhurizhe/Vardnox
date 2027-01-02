@@ -43,15 +43,19 @@ _HINTS = {
 class Policy:
     """All mutations run inside State.write_transaction, never committing here."""
 
+    ROLE_PREFIX = {None: "", "research": "", "chat": "chat_", "development": "dev_"}
+
     def __init__(self, db, role=None):
         self.db = db
         self.role = role
-        if role not in (None, "research", "chat"):
+        if role not in self.ROLE_PREFIX:
             raise ValueError("Invalid worker role")
 
     def execute(self, sql, args=()):
-        if self.role == "chat":
-            sql = re.sub(r"\b(policy_state|policy_days|policy_events|model_cooldowns)\b", r"chat_\1", sql)
+        prefix = self.ROLE_PREFIX[self.role]
+        if prefix:
+            sql = re.sub(r"\b(policy_state|policy_days|policy_events|model_cooldowns)\b",
+                         prefix + r"\1", sql)
         return self.db.execute(sql, args)
 
     def used(self, day):
@@ -172,13 +176,16 @@ class Policy:
         used = used[0] if used else 0
         limit = row["daily_call_limit"]
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if self.role in ("chat", "research") and version >= 9:
-            # Shared hard daily cap across both role ledgers (Dot v9).
-            other = Policy(self.db, "chat" if self.role == "research" else "research")
-            used += other.used(day)
+        if self.role in ("chat", "research", "development") and version >= 9:
+            # Shared hard daily cap across role ledgers (v9 chat+research, v11 adds development).
+            roles = [name for name in ("research", "chat", "development")
+                     if name != self.role and (version >= 11 or name != "development")]
+            used += sum(Policy(self.db, name).used(day) for name in roles)
             limit = Policy(self.db).row()["daily_call_limit"]
         elif self.role is None and version >= 9:
             used += Policy(self.db, "chat").used(day)
+            if version >= 11:
+                used += Policy(self.db, "development").used(day)
         if used >= limit:
             reasons.append("daily_budget")
         return reasons

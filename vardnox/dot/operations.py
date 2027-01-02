@@ -51,6 +51,8 @@ TOOLS = {
     'vardnox_schedule_update': ('schedules', 'Modify, pause, resume or cancel exact schedule ID/version in place; returns queued and already claimed effects. Resume skips paused windows',
         schema(dict(id=INTEGER, version=INTEGER, action={'type': 'string', 'enum': ['modify', 'pause', 'resume', 'cancel']},
                     changes=schema(RULE_FIELDS, [])), ['id', 'version', 'action'])),
+    'vardnox_development_submit': ('development', 'Submit one immutable development task card that the trusted end prepared for this exact authorised user request. Supply only the card reference and its digest; identity, paths, argv and approval are bound by the server',
+        schema(dict(spec_ref=TEXT, spec_digest=TEXT), ['spec_ref', 'spec_digest'])),
     'vardnox_schedule_exception': ('schedules', 'Move or skip one original window, identified by local_due (its local datetime in the schedule timezone) or legacy original_due epoch; the service resolves the window. Changes no future regular windows and refuses already claimed work. local_time is the replacement local datetime in the schedule timezone',
         schema(dict(id=INTEGER, version=INTEGER, original_due=STAMP, local_due=TEXT,
                     action={'type': 'string', 'enum': ['move', 'skip']}, local_time=TEXT, fold=FOLD),
@@ -164,7 +166,12 @@ class Operations:
             self.db.execute('INSERT INTO dot_operation_calls VALUES(?,?,?)', (request['id'], call_id, receipt_id))
             from . import approval
             if approval.required(read_config(self.home), permission):
-                result = approval.request(self.state, request, receipt_id, name, payload, now)
+                preview = None
+                if name == 'vardnox_development_submit':
+                    from . import development
+                    preview = development.preview_for(self.db, args)
+                result = approval.request(self.state, request, receipt_id, name, payload, now,
+                                          preview=preview)
             else:
                 result = self.apply(name, args, request, now, receipt_id)
             self.db.execute('UPDATE dot_operations SET receipt=? WHERE id=?',
@@ -178,6 +185,10 @@ class Operations:
         result = getattr(self, name.removeprefix('vardnox_'))(args, request, now)
         result.update(receipt_id=receipt_id, request_id=request['id'], observed_at=now)
         after = result['after']
+        if name == 'vardnox_development_submit' and result['changed'] and after['notify'] != 'none':
+            body = f"任务 #{after['id']} · 开发队列 · 版本 {after['version']} · {after['status']}"
+            result['delivery_id'] = store.deliver(self.state, request, f'dot-operation:{receipt_id}',
+                                                  body, now=now, task_id=after['id'])
         if name == 'vardnox_task_submit' and result['changed'] and after['notify'] != 'none':
             body = f"任务 #{after['id']} · 版本 {after['version']} · {after['status']}"
             result['delivery_id'] = store.deliver(self.state, request, f'dot-operation:{receipt_id}',
@@ -320,6 +331,18 @@ class Operations:
             else:
                 raise ValueError('task_ended')
         return dict(before=before, after=task_record(self.db, ident), changed=changed)
+
+    def development_submit(self, args, request, now):
+        import re
+        from . import development
+        if not re.fullmatch(r'[0-9a-f]{64}', args['spec_digest']):
+            raise ValueError('invalid_arguments')
+        approval_ref = request['_approval_id'] if isinstance(request, dict) else None
+        result = development.submit_card(self.state, self.home, request, args, now,
+                                        approval_ref=approval_ref)
+        after = task_record(self.db, result['task_id'])
+        return dict(before=None, after=after, changed=True, spec_ref=result['spec_ref'],
+                    spec_digest=result['spec_digest'], workspace_id=result['workspace_id'])
 
     def schedule_create(self, args, request, now):
         from .scripts import binding

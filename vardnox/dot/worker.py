@@ -203,7 +203,7 @@ def command(home, args, app_token, bot_token):
     state = State(home, migrate=not read_only,
                   restricted=(cmd == "work" and args.role == "research"))
     with closing(state.db):
-        if state.db.execute("PRAGMA user_version").fetchone()[0] not in (9, 10):
+        if state.db.execute("PRAGMA user_version").fetchone()[0] not in (9, 10, 11):
             raise ValueError("Initialize a Dot home first or migrate a stopped copy.")
         if cmd == "work":
             return work(home, state, once=args.once, role=args.role)

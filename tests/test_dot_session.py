@@ -90,7 +90,7 @@ class DotTests(unittest.TestCase):
         outbox.mark_sent(self.state.db, self.row(ident)["delivery_id"], "200.1", time.time())
 
     def test_schema_is_opt_in_and_existing_requires_explicit_migration(self):
-        self.assertEqual(self.state.db.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(self.state.db.execute("PRAGMA user_version").fetchone()[0], 11)
         other = self.home / "legacy"
         initialize(other)
         old = State(other)

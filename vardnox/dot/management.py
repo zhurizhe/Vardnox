@@ -44,7 +44,10 @@ def lease_seconds(config):
 
 def shared_used(db, now):
     day = utc_day(now)
-    return Policy(db, 'research').used(day) + Policy(db, 'chat').used(day)
+    total = Policy(db, 'research').used(day) + Policy(db, 'chat').used(day)
+    if db.execute('PRAGMA user_version').fetchone()[0] >= 11:
+        total += Policy(db, 'development').used(day)
+    return total
 
 
 def source_for(db, task_id):
@@ -56,6 +59,9 @@ def source_for(db, task_id):
 
 def permitted(home, config, job, source):
     permission = 'schedules' if job['schedule_id'] is not None else 'tasks'
+    if job.get('execution_mode') == 'development' or job.get('queue_role') == 'development':
+        if 'development' not in operations.permissions(config):
+            return False
     return (source is not None and store.authorised(home, source['owner'])
             and permission in operations.permissions(config))
 
@@ -123,6 +129,13 @@ class Management:
 
     # ------------------------------------------------------------------ claims
     def claim(self, config, *, now=None, actor='research', materialize=True):
+        """Pick one executable item from the research and development queues.
+
+        One global background slot is preserved. Each role is gated by its own
+        failure ledger, development stays closed unless explicitly enabled, and
+        a blocked role never starves the other queue.
+        """
+        from . import development
         now = time.time() if now is None else now
         if materialize:
             self.materialize(now)
@@ -133,27 +146,43 @@ class Management:
             if db.execute("SELECT 1 FROM dot_runs WHERE status IN ('claimed','running')").fetchone():
                 return None
             if db.execute("SELECT 1 FROM tasks t JOIN dot_task_meta m ON m.task_id=t.id "
-                          "WHERE t.status='running' AND t.queue_role='research'").fetchone():
+                          "WHERE t.status='running' AND t.queue_role IN ('research','development')").fetchone():
                 return None
-            policy = Policy(db, 'research')
             settings = load_policy(config)
-            policy.configure(settings, now)
-            reasons = policy.reasons(now)
-            if any(reason != 'daily_budget' for reason in reasons):
-                return None
+            policies = {role: Policy(db, role) for role in ('research', 'development')}
+            for policy in policies.values():
+                policy.configure(settings, now)
+            role_reasons = {role: policy.reasons(now) for role, policy in policies.items()}
+            try:
+                dev_enabled = development.enabled(config)
+            except ValueError:
+                dev_enabled = False
+            allowed = operations.permissions(config)
             used = shared_used(db, now)
-            candidates = db.execute("""SELECT t.id FROM tasks t
+            candidates = db.execute("""SELECT t.id,t.queue_role FROM tasks t
                 JOIN dot_task_meta m ON m.task_id=t.id
                 LEFT JOIN schedules s ON s.id=t.schedule_id
                 WHERE t.status IN ('queued','deferred') AND t.due<=?
-                AND t.queue_role='research' AND m.cancel_requested=0 AND m.pause_requested=0
+                AND t.queue_role IN ('research','development')
+                AND m.cancel_requested=0 AND m.pause_requested=0
                 AND (s.id IS NULL OR s.auto_pause_reason IS NULL)
                 ORDER BY CASE m.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
                          t.due, t.id""", (now,)).fetchall()
             for item in candidates:
-                task_id = item['id']
+                task_id, role = item['id'], item['queue_role']
+                if role == 'development' and (not dev_enabled or 'development' not in allowed):
+                    continue
+                if any(reason != 'daily_budget' for reason in role_reasons.get(role, ())):
+                    continue
                 job = operations.task_record(db, task_id)
                 source = source_for(db, task_id)
+                if job is None:
+                    continue
+                if role == 'development':
+                    if job['schedule_id'] is not None or job['execution_mode'] != 'development':
+                        continue
+                    if self._dev_expired(db, task_id, now):
+                        continue
                 if not permitted(self.home, config, job, source):
                     continue
                 if job['execution_mode'] != 'script' and used >= settings.daily_call_limit:
@@ -174,7 +203,7 @@ class Management:
                         lease_until,status,stage,claim_actor,created,updated)
                         VALUES(?,?,?,?,?,'running','claimed',?,?,?)""",
                                         (task_id, attempt_no, job['execution_mode'], lease_gen,
-                                         now + lease, actor, now, now)).lastrowid
+                                         now + lease, role, now, now)).lastrowid
                 db.execute("UPDATE tasks SET status='running',started=? WHERE id=?", (now, task_id))
                 db.execute("""INSERT OR REPLACE INTO dot_job_runs(task_id,stage,native_thread,native_turn,
                     attempt_id,supplement_seen,progress_count,delivery_id,closed,run_id)
@@ -188,6 +217,20 @@ class Management:
                 run = run_record(db, run_id)
                 return dict(job=operations.task_record(db, task_id), source=dict(source), run=run)
         return None
+
+    def _dev_expired(self, db, task_id, now):
+        row = db.execute("SELECT card FROM dot_dev_defs WHERE task_id=? ORDER BY revision DESC LIMIT 1",
+                         (task_id,)).fetchone()
+        if row is None:
+            return True
+        card = json.loads(row['card'])
+        if card['budget']['deadline'] <= now:
+            db.execute("UPDATE tasks SET status='blocked',error_code='deadline_expired',finished=? WHERE id=?",
+                       (now, task_id))
+            db.execute("""UPDATE dot_dev_workspaces SET status='isolated',updated=?
+                WHERE task_id=? AND status IN ('reserved','prepared')""", (now, task_id))
+            return True
+        return False
 
     def verify(self, run_id, lease_gen, task_id, *, now=None, lease=None, renew=True):
         """Validate the executor binding, optionally extending its lease."""
@@ -309,7 +352,7 @@ class Management:
         with self.transaction() as db:
             service_state.clear_task(db, generation, now=now)
 
-    def begin_execution(self, run, job, config, *, now=None):
+    def begin_execution(self, run, job, config, *, now=None, role='research'):
         """Reserve one model attempt for this run and mark the execution stage."""
         now = time.time() if now is None else now
         with self.transaction() as db:
@@ -321,7 +364,7 @@ class Management:
                 raise NativeError('cancelled' if current['cancel_requested'] else 'pause_requested')
             from . import budget
             proxy = SimpleNamespace(db=db, write_transaction=nullcontext)
-            attempt = budget.reserve(proxy, config, task_id=job['id'], run_id=run['id'])
+            attempt = budget.reserve(proxy, config, task_id=job['id'], run_id=run['id'], role=role)
             db.execute("UPDATE dot_job_runs SET stage='starting',attempt_id=?,supplement_seen=? WHERE run_id=?",
                        (attempt, len(job['supplement']), run['id']))
             db.execute("UPDATE dot_runs SET stage='starting',updated=? WHERE id=?", (now, run['id']))
@@ -409,6 +452,14 @@ class Management:
             db.execute("UPDATE dot_job_runs SET stage='blocked',closed=1 WHERE run_id=?", (run['id'],))
             db.execute("""UPDATE call_attempts SET outcome='blocked',finished_at=?
                 WHERE task_id=? AND run_id=? AND outcome='started'""", (now, run['task_id'], run['id']))
+            job = operations.task_record(db, run['task_id'])
+            source = source_for(db, run['task_id'])
+            if (job is not None and job.get('queue_role') == 'development' and source is not None
+                    and job['notify'] != 'none' and store.authorised(self.home, source['owner'])):
+                body = (f"任务 #{run['task_id']} · blocked\n原因：{report['reason']}。"
+                        "未继续执行，也未自动重试；恢复条件见阻塞记录。")
+                store.deliver(SimpleNamespace(db=db), source, f"dot-job:{run['task_id']}:blocked",
+                              body, full=False, task_id=run['task_id'], now=now)
             return {'task_id': run['task_id'], 'status': 'blocked', 'run_id': run['id']}
 
     def finish(self, run, status, text=None, code=None, *, closed=True, generation=None, now=None):
@@ -454,7 +505,7 @@ class Management:
         db.execute("UPDATE call_attempts SET outcome=?,error_code=?,finished_at=? WHERE task_id=? AND run_id=? AND outcome='started'",
                    (status, code, now, task_id, run['id']))
         db.execute('UPDATE dot_schedule_windows SET status=? WHERE task_id=?', (status, task_id))
-        Policy(db, 'research').finished(task_id, job['schedule_id'], status, code, now)
+        Policy(db, job.get('queue_role') or 'research').finished(task_id, job['schedule_id'], status, code, now)
         changed = True
         if status == 'succeeded' and job['schedule_id'] is not None:
             previous = db.execute('SELECT result_digest FROM dot_schedule_meta WHERE schedule_id=?',
@@ -528,10 +579,10 @@ class Management:
         """Isolate interrupted runs. Only provably uninvoked claims are requeued."""
         now = time.time() if now is None else now
         with self.transaction() as db:
-            rows = db.execute("""SELECT t.id,t.status,r.stage,r.attempt_id
+            rows = db.execute("""SELECT t.id,t.status,t.queue_role,r.stage,r.attempt_id
                 FROM tasks t JOIN dot_task_meta m ON m.task_id=t.id
                 LEFT JOIN dot_job_runs r ON r.task_id=t.id
-                WHERE t.queue_role='research' AND (t.status='running' OR
+                WHERE t.queue_role IN ('research','development') AND (t.status='running' OR
                     (t.status='queued' AND m.cancel_requested=1 AND r.task_id IS NULL))""").fetchall()
             for row in rows:
                 task_id = row['id']
@@ -556,6 +607,11 @@ class Management:
                 else:
                     db.execute("INSERT OR IGNORE INTO dot_job_runs(task_id,stage) VALUES(?,'uncertain')", (task_id,))
                     db.execute("UPDATE dot_job_runs SET stage='uncertain' WHERE task_id=?", (task_id,))
+                if row['queue_role'] == 'development':
+                    # Pending effects and workspace state must be reconciled by the
+                    # trusted operator; the workspace stays isolated from reuse.
+                    db.execute("""UPDATE dot_dev_workspaces SET status='isolated',updated=?
+                        WHERE task_id=? AND status IN ('reserved','prepared','sealed')""", (now, task_id))
                 self._needs_review_tx(db, task_id, now)
         return None
 
@@ -599,6 +655,80 @@ class Management:
         db.execute('UPDATE dot_job_runs SET delivery_id=? WHERE task_id=?', (delivery, task_id))
         db.execute('UPDATE dot_runs SET delivery_id=? WHERE id=(SELECT run_id FROM dot_job_runs WHERE task_id=?)',
                    (delivery, task_id))
+
+    # ------------------------------------------------------- development
+    def seal_candidate(self, run, sealed, card, *, closed=True, now=None):
+        """Executor finished a candidate: hand it to independent review, never success."""
+        now = time.time() if now is None else now
+        digest = sealed.get('candidate_digest') if isinstance(sealed, dict) else None
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ValueError('invalid_candidate')
+        with self.transaction() as db:
+            self._checked(db, run, now)
+            job = operations.task_record(db, run['task_id'])
+            if job['cancel_requested'] or job['pause_requested']:
+                raise LeaseError('cancelled' if job['cancel_requested'] else 'pause_requested')
+            task_id = run['task_id']
+            if not closed:
+                return self._finish_tx(db, run, 'needs_review', None, 'seal_unconfirmed', False, now)
+            db.execute("""UPDATE tasks SET status='needs_review',error_code='candidate_ready',
+                result=?,finished=? WHERE id=?""", (digest, now, task_id))
+            db.execute("""UPDATE dot_runs SET status='needs_review',stage='sealed',result=?,
+                error_code='candidate_ready',closed=1,finished=?,updated=?,lease_until=NULL WHERE id=?""",
+                       (digest, now, now, run['id']))
+            db.execute("UPDATE dot_job_runs SET stage='sealed',closed=1 WHERE run_id=?", (run['id'],))
+            db.execute("""UPDATE call_attempts SET outcome='sealed',finished_at=?
+                WHERE task_id=? AND run_id=? AND outcome='started'""", (now, task_id, run['id']))
+            db.execute("UPDATE dot_dev_workspaces SET status='sealed',updated=? WHERE workspace_id=?",
+                       (now, card['workspace']['workspace_id']))
+            source = source_for(db, task_id)
+            if (job['notify'] != 'none' and source is not None
+                    and store.authorised(self.home, source['owner'])):
+                store.deliver(SimpleNamespace(db=db), source, f"dot-job:{task_id}:terminal",
+                              f"任务 #{task_id} · needs_review\n候选已封存，等待独立审核；未自动判为成功，未提交、推送或部署。",
+                              full=False, task_id=task_id, now=now)
+            return {'task_id': task_id, 'status': 'needs_review', 'candidate_digest': digest}
+
+    def review_decision(self, task_id, candidate_digest, decision, reason, receipt_text,
+                        reviewer, now):
+        """Trusted review transaction: bind one decision to one sealed candidate digest."""
+        with self.transaction() as db:
+            task = db.execute('SELECT t.id,t.status,t.queue_role,t.schedule_id,t.error_code,m.notify '
+                              'FROM tasks t JOIN dot_task_meta m ON m.task_id=t.id WHERE t.id=?',
+                              (task_id,)).fetchone()
+            if task is None or task['queue_role'] != 'development':
+                raise LeaseError('not_development_task')
+            if task['status'] != 'needs_review' or task['error_code'] != 'candidate_ready':
+                raise LeaseError('not_ready_for_review')
+            run = db.execute("""SELECT * FROM dot_runs WHERE task_id=? AND status='needs_review'
+                ORDER BY id DESC LIMIT 1""", (task_id,)).fetchone()
+            if run is None:
+                raise LeaseError('not_ready_for_review')
+            evidence = db.execute('SELECT 1 FROM dot_dev_evidence WHERE run_id=? AND task_id=? AND candidate_digest=?',
+                                  (run['id'], task_id, candidate_digest)).fetchone()
+            if evidence is None:
+                raise LeaseError('candidate_mismatch')
+            old = db.execute('SELECT * FROM dot_dev_reviews WHERE task_id=? AND candidate_digest=?',
+                             (task_id, candidate_digest)).fetchone()
+            if old is not None:
+                return {'duplicate': True, 'task_id': task_id, 'decision': old['decision'],
+                        'status': 'succeeded' if old['decision'] == 'accepted' else 'failed'}
+            status = 'succeeded' if decision == 'accepted' else 'failed'
+            code = None if decision == 'accepted' else (reason or 'rejected')
+            db.execute("UPDATE tasks SET status=?,result=?,error_code=?,finished=? WHERE id=?",
+                       (status, receipt_text, code, now, task_id))
+            db.execute("""INSERT INTO dot_dev_reviews(task_id,candidate_digest,reviewer,decision,reason,receipt,created)
+                VALUES(?,?,?,?,?,?,?)""",
+                       (task_id, candidate_digest, reviewer, decision, reason, receipt_text, now))
+            Policy(db, 'development').finished(task_id, None, status, code, now)
+            source = source_for(db, task_id)
+            if (source is not None and task['notify'] != 'none'
+                    and store.authorised(self.home, source['owner'])):
+                delivery = store.deliver(SimpleNamespace(db=db), source, f"dot-job:{task_id}:review",
+                                         receipt_text, full=True, task_id=task_id, now=now)
+                db.execute('UPDATE dot_job_runs SET delivery_id=? WHERE task_id=?', (delivery, task_id))
+            return {'duplicate': False, 'task_id': task_id, 'status': status, 'decision': decision,
+                    'candidate_digest': candidate_digest}
 
     # ------------------------------------------------------- script boundary
     def script_save(self, ctx, row):

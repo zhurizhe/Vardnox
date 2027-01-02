@@ -1,0 +1,105 @@
+{
+  "after_recovery": {
+    "exit": 0
+  },
+  "bad_protocol": {
+    "error": "protocol_mismatch",
+    "ok": false,
+    "type": "ready"
+  },
+  "control": {
+    "body": {
+      "cwd": "/src",
+      "env_keys": [
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "PATH",
+        "PWD",
+        "TMPDIR"
+      ],
+      "uid": 994
+    },
+    "exit": 0
+  },
+  "cpu_limit": {
+    "closed": true,
+    "elapsed": 3.51,
+    "exit": 137,
+    "signal": null,
+    "timed_out": false
+  },
+  "disconnect": {
+    "leftover_pids": []
+  },
+  "foreign_uid": {
+    "reply": "{\"type\": \"ready\", \"ok\": false, \"error\": \"forbidden\"}",
+    "returncode": 0
+  },
+  "fsize_limit": {
+    "exit": 4,
+    "signal": null,
+    "stdout": "FSIZE-BLOCKED OSError"
+  },
+  "isolation": {
+    "checks": {
+      "dns": "blocked:gaierror",
+      "home_list": "blocked:FileNotFoundError",
+      "host_secret": "blocked:FileNotFoundError",
+      "ipv4": "blocked:OSError",
+      "ipv6": "blocked:OSError",
+      "loopback": "blocked:ConnectionRefusedError",
+      "proc1": "ok:/usr/bin/bwrap --die-with-parent --new-session --unshare-all --cap-drop ALL --pr",
+      "src_new": "blocked:OSError",
+      "src_write": "blocked:PermissionError",
+      "tmp_write": "ok:ok",
+      "unix_socket": "blocked:FileNotFoundError"
+    },
+    "exit": 0,
+    "isolated": true,
+    "runner": "isolated_bwrap"
+  },
+  "memory_limit": {
+    "exit": 1,
+    "memory_error": true,
+    "signal": null
+  },
+  "output_cap": {
+    "exit": 0,
+    "stderr_len": 65536,
+    "stdout_len": 65536,
+    "truncated": true
+  },
+  "peer_uid": {
+    "ready": {
+      "ok": true,
+      "protocol": 1,
+      "runner_uid": 994,
+      "server_pid": 96458,
+      "type": "ready"
+    },
+    "server_uid": 994
+  },
+  "pid_limit": {
+    "exit": 3,
+    "stdout": "FORK-BLOCKED BlockingIOError"
+  },
+  "second_connection": {
+    "error": "busy",
+    "ok": false,
+    "type": "ready"
+  },
+  "tree_kill": {
+    "closed": true,
+    "duration": 2.052,
+    "elapsed": 2.06,
+    "exit": null,
+    "leftover_pids": [],
+    "signal": 15,
+    "timed_out": true
+  },
+  "unknown_command": {
+    "error": "unknown_command",
+    "type": "error"
+  }
+}

@@ -158,11 +158,21 @@ class Toolbox:
             if (worker['current_task'] not in visible
                     or not self._can_read_result('task', worker['current_task'])):
                 worker.update(current_task=None, task_deadline=None, progress=None, redacted=True)
+        try:
+            from . import development as development_module
+            development_on = development_module.enabled(config)
+        except ValueError:
+            development_on = False
+        development_blockers = []
+        if self.state.db.execute("PRAGMA user_version").fetchone()[0] >= 11:
+            development_blockers = Policy(self.state.db, 'development').reasons(now)
         return {"execution_enabled": config.get("execution_enabled") is True,
                 "dot_enabled": store.enabled(config), "local_attempts": used,
                 "daily_call_limit": settings.daily_call_limit,
                 "provider_balance": "UNKNOWN", "blockers": blockers,
                 "research_blockers": research_blockers,
+                "development_enabled": development_on,
+                "development_blockers": development_blockers,
                 "harness_executable_available": isinstance(executable, str) and bool(shutil.which(executable)),
                 "native_credential_configured": bool(os.environ.get("VARDNOX_DOT_KEY")),
                 "workers": workers,
@@ -227,6 +237,21 @@ class Toolbox:
                FROM dot_runs WHERE task_id=? ORDER BY id""", (ident,))]
         record['deliveries'] = [dict(r) for r in db.execute(
             "SELECT id,state,version,display_kind,remote_ts,reason,created,updated FROM deliveries WHERE task_id=? ORDER BY id", (ident,))]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dot_dev_defs'").fetchone():
+            definitions = db.execute("""SELECT task_id,revision,spec_id,spec_digest,workspace_id,
+                branch,repo_id,commit_sha,tree_sha,approval_ref,created FROM dot_dev_defs
+                WHERE task_id=? ORDER BY revision""", (ident,)).fetchall()
+            if definitions:
+                record['development'] = {
+                    'definitions': [dict(r) for r in definitions],
+                    'workspaces': [dict(r) for r in db.execute("""SELECT workspace_id,status,repo_id,
+                        commit_sha,branch,created,updated FROM dot_dev_workspaces WHERE task_id=?""", (ident,))],
+                    'evidence': [dict(r) for r in db.execute("""SELECT run_id,candidate_digest,
+                        baseline_commit,baseline_tree,diff_digest,commands,report,sealed
+                        FROM dot_dev_evidence WHERE task_id=? ORDER BY sealed""", (ident,))],
+                    'reviews': [dict(r) for r in db.execute("""SELECT id,candidate_digest,reviewer,
+                        decision,reason,receipt,created FROM dot_dev_reviews WHERE task_id=? ORDER BY id""", (ident,))],
+                }
         record['usage'] = self._usage_record(task_id=ident)
         return record
 

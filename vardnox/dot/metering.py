@@ -166,6 +166,10 @@ class _Handler(BaseHTTPRequestHandler):
             if srv.closed:
                 self.send_error(410)
                 return
+            if srv.max_requests is not None and srv.requests >= srv.max_requests:
+                self.send_error(429)
+                return
+            srv.requests += 1
             try:
                 request_id = srv.ledger.begin()
             except (sqlite3.Error, NativeError):
@@ -272,7 +276,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def transport(state, config, role, attempt_id, timeout, *, inbox_id=None, task_id=None, run_id=None):
+def transport(state, config, role, attempt_id, timeout, *, inbox_id=None, task_id=None, run_id=None,
+              max_requests=None):
     """Per-attempt authenticated loopback; credentials stay in trusted process."""
     routing = native.route(config)
     ledger = Ledger(state.database, role, attempt_id, routing['model'],
@@ -281,6 +286,7 @@ def transport(state, config, role, attempt_id, timeout, *, inbox_id=None, task_i
     srv.route, srv.ledger, srv.key = routing, ledger, os.environ.get('VARDNOX_DOT_KEY')
     srv.token, srv.timeout = secrets.token_urlsafe(32), max(1, float(timeout))
     srv.lock, srv.active, srv.closed = threading.Lock(), set(), False
+    srv.max_requests, srv.requests = max_requests, 0
     thread = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
     thread.start()
     local_config = MeteredConfig(config, srv.token)

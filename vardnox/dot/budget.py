@@ -7,14 +7,19 @@ from ..editions.app_server import NativeError
 from .management import shared_used
 
 
-def reserve(state, config, *, inbox_id=None, task_id=None, run_id=None):
+def reserve(state, config, *, inbox_id=None, task_id=None, run_id=None, role=None):
     """Charge one model attempt to the role ledger under the shared daily cap."""
     if (inbox_id is None) == (task_id is None):
         raise ValueError("One attempt binding required")
+    if role is None:
+        role = 'chat' if inbox_id is not None else 'research'
+    if role not in ('chat', 'research', 'development'):
+        raise ValueError('invalid_role')
+    if (role == 'chat') != (inbox_id is not None):
+        raise ValueError('Role binding mismatch')
     with state.write_transaction():
         now = time.time()
         settings = load_policy(config)
-        role = 'chat' if inbox_id is not None else 'research'
         policy = Policy(state.db, role)
         policy.configure(settings, now)
         day = utc_day(now)

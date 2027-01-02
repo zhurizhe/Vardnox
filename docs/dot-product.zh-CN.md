@@ -4,6 +4,8 @@
 
 [技术设计与代码取舍](dot-design.zh-CN.md) · [测试用例](dot-tests.zh-CN.md) · [开发计划](dot-plan.zh-CN.md)
 
+后续设计见[受限开发执行器 DEV01–DEV08](dot-development-product.zh-CN.md)，已实现，见[实现记录](dot-development-implementation-2027-01-02.zh-CN.md)。
+
 ## 产品定位
 
 Vardnox 是一个轻量、可自托管的个人 AI 运行框架。一个人选定一个 Harness，带上自己的宪法、身份、目标、记忆、工具和数据，就有了自己的 Dot。首个组合是 Codex 与 Slack 私信。以后换聊天入口、机器或 Harness，个人资产与待办工作应能带走。

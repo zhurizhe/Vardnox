@@ -12,7 +12,7 @@ from .errors import HINTS
 from .policy import Policy
 from .schedule import advance_due, initial_due
 
-CURRENT_SCHEMA = 10
+CURRENT_SCHEMA = 11
 
 
 class State:
@@ -102,6 +102,10 @@ class State:
                     from ..dot.store import migrate_v10
                     migrate_v10(self.db)
                     version = 10
+                if dot and version < 11:
+                    from ..dot.store import migrate_v11
+                    migrate_v11(self.db)
+                    version = 11
         if self.db.execute("PRAGMA user_version").fetchone()[0] >= 7:
             if self.role is not None and migrate:
                 with self.write_transaction():

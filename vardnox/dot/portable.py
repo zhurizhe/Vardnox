@@ -247,6 +247,11 @@ def _copy_records(source, target):
     return versions
 
 
+def _has_development(db):
+    from .merge import has_development_records
+    return has_development_records(db)
+
+
 def transfer(source, destination, *, mode):
     """Atomically publish an inert new home; errors remove only private staging."""
     if mode not in ('migrate', 'copy'):
@@ -261,8 +266,10 @@ def transfer(source, destination, *, mode):
             src.row_factory = sqlite3.Row
             try:
                 version = src.execute('PRAGMA user_version').fetchone()[0]
-                if (mode == 'migrate' and version != 7) or (mode == 'copy' and version not in (8, 9, 10)):
-                    raise ValueError('Expected schema v7 for migrate or v8/v9/v10 for copy')
+                if (mode == 'migrate' and version != 7) or (mode == 'copy' and version not in (8, 9, 10, 11)):
+                    raise ValueError('Expected schema v7 for migrate or v8/v9/v10/v11 for copy')
+                if mode == 'copy' and _has_development(src):
+                    raise ValueError('development_records_unsupported')
                 manifest = dict(mode=mode, source_schema=version, source=str(source),
                                 execution_enabled=False, source_inventory=_inventory(src),
                                 warnings=['Native sessions and credentials are not portable.',
@@ -350,8 +357,8 @@ def freeze(home):
     """Preserve new effects and reject all future SQLite writes, never restore v7."""
     home = _home(home)
     with stopped(home) as (database, config, gate):
-        if gate.execute('PRAGMA user_version').fetchone()[0] not in (8, 9, 10):
-            raise ValueError('Freeze requires a Dot v8/v9 ledger')
+        if gate.execute('PRAGMA user_version').fetchone()[0] not in (8, 9, 10, 11):
+            raise ValueError('Freeze requires a Dot v8/v9/v10/v11 ledger')
         receipt = dict(mode='frozen', execution_enabled=False,
                        inventory=_inventory(gate),
                        warnings=['Current results, charges and deliveries were retained.',

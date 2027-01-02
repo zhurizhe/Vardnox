@@ -288,7 +288,7 @@ def _import_into(home, source_specs, now, fresh):
                 with closing(sqlite3.connect(snapshot)) as src:
                     src.row_factory = sqlite3.Row
                     version = src.execute('PRAGMA user_version').fetchone()[0]
-                    if version not in (7, 8, 9, 10):
+                    if version not in (7, 8, 9, 10, 11):
                         raise ValueError('Unsupported source schema: ' + str(version))
                     report['sources'] = [item for item in report['sources'] if item['label'] != spec.label]
                     report['sources'].append({'label': spec.label, 'origin': spec.origin,
@@ -312,8 +312,27 @@ def _import_into(home, source_specs, now, fresh):
     return report
 
 
+DEV_TABLES = ('dot_dev_cards', 'dot_dev_defs', 'dot_dev_workspaces', 'dot_dev_evidence',
+              'dot_dev_reviews', 'dot_dev_blobs', 'dot_dev_repos', 'dot_dev_checks',
+              'dev_policy_days', 'dev_policy_events')
+
+
+def has_development_records(db, tables=None):
+    """Development history cannot be replayed by an older home; refuse it whole."""
+    tables = set(_tables(db)) if tables is None else set(tables)
+    for table in DEV_TABLES:
+        if table in tables and db.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]:
+            return True
+    if 'dev_policy_state' in tables:
+        if db.execute('SELECT failure_count FROM dev_policy_state WHERE id=1').fetchone()[0]:
+            return True
+    return False
+
+
 def _import_source(db, src, spec, version, report, now):
     tables = set(_tables(src))
+    if has_development_records(src, tables):
+        raise ValueError('development_records_unsupported')
     # These histories have no safe cross-source replay or ID mapping yet.
     # Never issue a clean reconciliation report merely because tasks copied.
     for table in ('dot_runs', 'dot_effects', 'dot_script_runs', 'dot_approvals',

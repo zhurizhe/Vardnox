@@ -1,0 +1,71 @@
+{
+  "task_id": 1,
+  "spec_ref": "dv-d176407b2f65",
+  "spec_digest": "5c22d3b48e198076b4440ab8e7a8429d212fdf9c16a504b38a07ca87a8177018",
+  "repo_commit": "3dc4e3b59f5ca6fc1259f888a89860e9498c2699",
+  "repo_tree": "fd99d41c9105e67b39545a15e27d5f48bdb662ff",
+  "state_db": "/home/vardnox/.local/state/vardnox-dev-exec-20270102/home/tasks/state.sqlite3",
+  "execute_seconds": 166.8,
+  "status_after_execute": {
+    "status": "needs_review",
+    "error_code": "candidate_ready"
+  },
+  "runs": [
+    {
+      "id": 1,
+      "status": "needs_review",
+      "stage": "sealed",
+      "error_code": "candidate_ready",
+      "result": "8c385185b8696565db36dd8e97890fc548dd4342b218bf3985a9845a07cbd73c"
+    }
+  ],
+  "candidate_digest": "8c385185b8696565db36dd8e97890fc548dd4342b218bf3985a9845a07cbd73c",
+  "diff": "--- a/vardnox/core/publish.py\n+++ b/vardnox/core/publish.py\n@@ -305,7 +305,7 @@\n         raise CapabilityError(\"invalid_rules\", \"Rules must be a JSON object\")\n     known_keys = {\"platform\", \"version\", \"required_fields\", \"max_chars\", \"max_media\",\n                   \"max_media_bytes\", \"allowed_media_types\", \"title_max_chars\",\n-                  \"body_max_chars\", \"required_media\"}\n+                  \"body_max_chars\", \"body_max_bytes\", \"title_max_bytes\", \"required_media\"}\n     if set(parsed) - known_keys:\n         raise CapabilityError(\"invalid_rules\", \"Rules contain unsupported keys\")\n     rule_platform = parsed.get(\"platform\")\n@@ -503,6 +503,9 @@\n         \"manuscript_version\": manifest.get(\"manuscript_version\"),\n         \"title\": manifest.get(\"title\"),\n         \"body_sha256\": manifest.get(\"body_sha256\"),\n+        \"body_chars\": manifest.get(\"body_chars\"),\n+        \"body_bytes\": manifest.get(\"body_bytes\"),\n+        \"has_body_bytes\": \"body_bytes\" in manifest,\n         \"media_digest\": manifest.get(\"media_digest\"),\n         \"media\": manifest.get(\"media\") or [],\n         \"scheduled_local\": manifest.get(\"scheduled_local\"),\n@@ -556,15 +559,27 @@\n                 uncertainties.append(f\"unknown_required_field:{field}\")\n             elif available[field] in (None, \"\", []):\n                 missing.append(field)\n+        for key in (\"max_chars\", \"body_max_chars\", \"body_max_bytes\"):\n+            if key in rules and (not isinstance(rules[key], int) or isinstance(rules[key], bool)\n+                                 or rules[key] < 1):\n+                raise CapabilityError(\"invalid_rules\", f\"{key} must be a positive integer\")\n         body_chars = manifest.get(\"body_chars\")\n+        body_bytes = manifest.get(\"body_bytes\")\n         if \"max_chars\" in rules:\n-            if not isinstance(rules[\"max_chars\"], int) or rules[\"max_chars\"] < 1:\n-                raise CapabilityError(\"invalid_rules\", \"max_chars must be a positive integer\")\n             if isinstance(body_chars, int) and body_chars > rules[\"max_chars\"]:\n                 issues.append({\"code\": \"exceeds_max_chars\", \"field\": \"body\",\n                                \"actual\": body_chars, \"limit\": rules[\"max_chars\"]})\n+        elif \"body_max_chars\" in rules or \"body_max_bytes\" in rules:\n+            pass\n         else:\n             uncertainties.append(\"max_chars_unknown\")\n+        if \"body_max_bytes\" in rules:\n+            if isinstance(body_bytes, int) and not isinstance(body_bytes, bool):\n+                if body_bytes > rules[\"body_max_bytes\"]:\n+                    issues.append({\"code\": \"exceeds_body_max_bytes\", \"field\": \"body\",\n+                                   \"actual\": body_bytes, \"limit\": rules[\"body_max_bytes\"]})\n+            else:\n+                uncertainties.append(\"body_bytes_unknown\")\n         if \"body_max_chars\" in rules and isinstance(body_chars, int) and body_chars > rules[\"body_max_chars\"]:\n             issues.append({\"code\": \"exceeds_body_max_chars\", \"field\": \"body\",\n                            \"actual\": body_chars, \"limit\": rules[\"body_max_chars\"]})\n@@ -572,6 +587,17 @@\n         if \"title_max_chars\" in rules and len(title) > rules[\"title_max_chars\"]:\n             issues.append({\"code\": \"exceeds_title_max_chars\", \"field\": \"title\",\n                            \"actual\": len(title), \"limit\": rules[\"title_max_chars\"]})\n+        if \"title_max_bytes\" in rules:\n+            limit = rules[\"title_max_bytes\"]\n+            if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:\n+                raise CapabilityError(\"invalid_rules\", \"title_max_bytes must be a positive integer\")\n+            if isinstance(title, str):\n+                title_bytes = len(title.encode(\"utf-8\"))\n+                if title_bytes > limit:\n+                    issues.append({\"code\": \"exceeds_title_max_bytes\", \"field\": \"title\",\n+                                   \"actual\": title_bytes, \"limit\": limit})\n+            else:\n+                uncertainties.append(\"title_bytes_unknown\")\n         media = manifest.get(\"media\") or []\n         if \"max_media\" in rules:\n             if not isinstance(rules[\"max_media\"], int) or rules[\"max_media\"] < 0:\n@@ -603,6 +629,10 @@\n             issues.append({\"code\": \"scheduled_in_past\", \"field\": \"scheduled_time\",\n                            \"actual\": manifest.get(\"scheduled_utc\"), \"limit\": None})\n         status = \"issues\" if (missing or issues) else \"passed\"\n+        if not (missing or issues) and (set(uncertainties) & {\n+                \"body_bytes_unknown\", \"max_chars_unknown\",\n+                \"body_max_chars_unknown\"}):\n+            status = \"unverified\"\n     snapshot_key = _preflight_snapshot(manifest, rules_info, rules_version)\n     scope = f\"{platform}|{manifest.get('manuscript_id') or manifest.get('body_sha256', '')[:16]}\"\n     ledger = _load_ledger(ctx)\n",
+  "diff_lines": 80,
+  "usage": {
+    "reservations": 1,
+    "attempts": [
+      {
+        "outcome": "sealed",
+        "error_code": null
+      }
+    ],
+    "upstream": {
+      "requests": 42,
+      "usage_known_requests": 42,
+      "usage_unknown_requests": 0,
+      "observed_input_tokens": 909851,
+      "observed_output_tokens": 6417
+    }
+  },
+  "review": {
+    "decision": "accepted",
+    "replay_ok": true,
+    "receipt": "任务 #1 · 开发候选 · accepted\n任务卡 dv-d176407b2f65 修订 1 摘要 5c22d3b48e198076…；运行号 1\n仓库 historical-preflight 基线提交 3dc4e3b59f5ca6fc1259f888a89860e9498c2699 树 fd99d41c9105e67b39545a15e27d5f48bdb662ff\n改动：vardnox/core/publish.py（49797 字节）；差异摘要 0e8cc0007f6c905e…\n候选摘要 8c385185b8696565db36dd8e97890fc548dd4342b218bf3985a9845a07cbd73c\n测试：repro 退出 0；adjacent 退出 0；target 退出 0\n影响：仅限授权的可写文件；未改测试与环境。未完成项：提交/推送/部署均未执行。\n审核：dot-independent 独立重放通过\n提交建议：由本人另行授权后基于上述文件改动提交；本回执不代表任何提交、推送或部署。"
+  },
+  "status_after_review": {
+    "status": "succeeded",
+    "error_code": null
+  },
+  "changed_files": [
+    {
+      "path": "vardnox/core/publish.py",
+      "size": 49797,
+      "sha256": "54773fe7744c1a7c9a66270cb6b4adce52db725bfabaf70d22f337200b146273"
+    }
+  ],
+  "commands": {
+    "repro": {
+      "exit": 0,
+      "timed_out": false
+    },
+    "adjacent": {
+      "exit": 0,
+      "timed_out": false
+    },
+    "target": {
+      "exit": 0,
+      "timed_out": false
+    }
+  }
+}

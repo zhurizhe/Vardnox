@@ -106,7 +106,7 @@ def open_server(home: Path, config: dict, role: str, owner: str) -> AppServer:
     routing = route(config)
     if config["dot"].get("enabled") is not True:
         raise NativeError("disabled")
-    if role not in ("chat", "research") or not isinstance(owner, str) or not owner:
+    if role not in ("chat", "research", "development") or not isinstance(owner, str) or not owner:
         raise NativeError("invalid_owner")
     spec = config.get("harness", {})
     if not isinstance(spec, dict) or spec.get("name", "codex") != "codex":
