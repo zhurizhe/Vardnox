@@ -822,6 +822,21 @@ class GatewayTests(DevelopmentBase):
         with self.assertRaises(development.DevError):
             development.check_routes(card, time.time(), home=self.home, routing=routing)
 
+    def test_development_selects_dedicated_free_route_without_mutating_chat(self):
+        from vardnox.dot import native
+        from vardnox.core.governance import read_config
+        original = read_config(self.home)
+        original['dot'].update(model='chat-model', base_url='http://127.0.0.1:17832/v1', billing='local')
+        route = {'model': 'SCNet-Max', 'base_url': 'http://127.0.0.1:17833/v1', 'billing': 'free'}
+        original['dot']['development']['route'] = route
+        self.assertEqual(native.route(development.model_config(original)), route)
+        self.assertEqual(native.route(original), {'model': 'chat-model', 'base_url': 'http://127.0.0.1:17832/v1', 'billing': 'local'})
+        for bad in (dict(route, billing='local'), dict(route, base_url='http://192.0.2.1/v1'),
+                    dict(route, api_key='not-allowed')):
+            original['dot']['development']['route'] = bad
+            with self.assertRaises(ValueError):
+                development.model_config(original)
+
     def test_gateway_limits_and_response_checks(self):
         card = self.card()
         route = {'id': 'scnet', 'model': 'scnet-max', 'base_url': 'https://example.invalid/v1', 'billing': 'free',
