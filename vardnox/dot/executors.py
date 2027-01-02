@@ -163,6 +163,10 @@ def _error_code(exc):
     return code if isinstance(code, str) and SAFE_CODE.fullmatch(code) else 'invalid_arguments'
 
 
+class _NotDispatched(NativeError):
+    """Only raised locally, before an executor can have received the work."""
+
+
 class ExecutorServer:
     def __init__(self, home, config):
         self.home = Path(home).resolve()
@@ -345,11 +349,11 @@ class ExecutorServer:
         job = _PendingJob(payload)
         with channel.cond:
             if self.stopped:
-                raise NativeError('isolation_unavailable')
+                raise _NotDispatched('isolation_unavailable')
             if channel.connection is None:
-                raise NativeError('executor_unavailable')
+                raise _NotDispatched('executor_unavailable')
             if channel.pending is not None:
-                raise NativeError('executor_busy')
+                raise _NotDispatched('executor_busy')
             channel.pending = job
             channel.cond.notify_all()
         deadline = time.monotonic() + timeout + 30
@@ -430,7 +434,7 @@ def _server(home):
     with _LOCKS:
         server = _SERVERS.get(str(Path(home).resolve()))
         if server is None:
-            raise NativeError('isolation_unavailable')
+            raise _NotDispatched('isolation_unavailable')
         return server
 
 
@@ -502,7 +506,6 @@ def _write_artifacts(home, run_id, receipt, contents):
 
 
 def run_script(home, config, run_id, row, data, timeout, check):
-    server = _server(home)
     payload = {
         'kind': 'script', 'role': 'research', 'run_id': run_id,
         'row': {key: row[key] for key in ('version', 'code', 'name', 'description') if key in row},
@@ -511,12 +514,12 @@ def run_script(home, config, run_id, row, data, timeout, check):
     }
     started = time.monotonic()
     try:
+        server = _server(home)
         result = server.drive('research', payload, timeout, {'check': check})
     except NativeError as exc:
-        if exc.code in ('executor_unavailable', 'isolation_unavailable', 'executor_busy'):
-            raise
+        # A remote error string cannot prove that the script never started.
         return {'run_id': run_id, 'version': row.get('version'), 'input_digest': hashlib.sha256(data).hexdigest(),
-                'status': 'failed', 'error': exc.code, 'closed': False, 'returncode': None,
+                'status': 'failed', 'error': exc.code, 'closed': isinstance(exc, _NotDispatched), 'returncode': None,
                 'stdout': '', 'stderr': '', 'artifacts': {}, 'observed_at': time.time()}
     receipt = result.get('receipt') if isinstance(result, dict) else None
     if not isinstance(receipt, dict):

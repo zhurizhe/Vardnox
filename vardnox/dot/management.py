@@ -164,7 +164,7 @@ class Management:
                 if paused:
                     run_id, lease_gen = paused['id'], paused['lease_gen'] + 1
                     db.execute("""UPDATE dot_runs SET status='running',stage='resumed',lease_gen=?,
-                        lease_until=?,updated=?,executor=?,error_code=NULL,finished=NULL WHERE id=?""",
+                        lease_until=?,updated=?,executor=?,error_code=NULL,finished=NULL,closed=0 WHERE id=?""",
                                (lease_gen, now + lease, now, job['execution_mode'], run_id))
                 else:
                     attempt_no = db.execute("SELECT coalesce(max(attempt_no),0)+1 FROM dot_runs WHERE task_id=?",
@@ -196,7 +196,7 @@ class Management:
             run = db.execute('SELECT * FROM dot_runs WHERE id=? AND task_id=?', (run_id, task_id)).fetchone()
             if run is None or run['lease_gen'] != lease_gen or run['status'] != 'running':
                 raise LeaseError('stale_executor')
-            if run['lease_until'] is None or run['lease_until'] < now:
+            if run['lease_until'] is None or run['lease_until'] <= now:
                 raise LeaseError('lease_expired')
             task = db.execute("""SELECT t.status,m.cancel_requested,m.pause_requested,m.supplement
                 FROM tasks t JOIN dot_task_meta m ON m.task_id=t.id WHERE t.id=?""", (task_id,)).fetchone()
@@ -211,7 +211,7 @@ class Management:
         with self.transaction() as db:
             now = time.time() if now is None else now
             cur = db.execute("""UPDATE dot_runs SET lease_until=?,updated=? WHERE id=? AND task_id=?
-                AND lease_gen=? AND status='running' AND lease_until>=?""",
+                AND lease_gen=? AND status='running' AND lease_until>?""",
                              (now + lease, now, run_id, task_id, lease_gen, now))
             if not cur.rowcount:
                 raise LeaseError('lease_expired')
@@ -232,6 +232,12 @@ class Management:
             raise ValueError('invalid_progress')
         with self.transaction() as db:
             self._checked(db, run, now)
+            if job['id'] != run['task_id']:
+                raise LeaseError('stale_executor')
+            job = operations.task_record(db, run['task_id'])
+            source = source_for(db, run['task_id'])
+            if source is None or not store.authorised(self.home, source['owner']):
+                raise LeaseError('permission_changed')
             row = db.execute('SELECT progress_count FROM dot_runs WHERE id=?', (run['id'],)).fetchone()
             if row['progress_count'] >= 20:
                 return {'recorded': False, 'reason': 'progress_limit'}
@@ -264,10 +270,10 @@ class Management:
                 WHERE m.task_id=? AND r.run_id=?""", (job_id, run['id'])).fetchone()
             if row is None:
                 raise LeaseError('stale_executor')
-            if row['pause_requested']:
-                return {'signal': 'pause'}
             if row['cancel_requested']:
                 return {'signal': 'cancel'}
+            if row['pause_requested']:
+                return {'signal': 'pause'}
             if len(row['supplement']) > (row['supplement_seen'] or 0):
                 text = row['supplement'][row['supplement_seen'] or 0:]
                 db.execute('UPDATE dot_job_runs SET supplement_seen=? WHERE task_id=? AND run_id=?',
@@ -279,7 +285,7 @@ class Management:
         row = db.execute('SELECT * FROM dot_runs WHERE id=? AND task_id=?', (run['id'], run['task_id'])).fetchone()
         if row is None or row['lease_gen'] != run['lease_gen'] or row['status'] != 'running':
             raise LeaseError('stale_executor')
-        if row['lease_until'] is None or row['lease_until'] < now:
+        if row['lease_until'] is None or row['lease_until'] <= now:
             raise LeaseError('lease_expired')
         task = db.execute('SELECT status FROM tasks WHERE id=?', (run['task_id'],)).fetchone()
         if task is None or task['status'] != 'running':
@@ -308,6 +314,11 @@ class Management:
         now = time.time() if now is None else now
         with self.transaction() as db:
             self._checked(db, run, now)
+            if job['id'] != run['task_id']:
+                raise LeaseError('stale_executor')
+            current = operations.task_record(db, run['task_id'])
+            if current['cancel_requested'] or current['pause_requested']:
+                raise NativeError('cancelled' if current['cancel_requested'] else 'pause_requested')
             from . import budget
             proxy = SimpleNamespace(db=db, write_transaction=nullcontext)
             attempt = budget.reserve(proxy, config, task_id=job['id'], run_id=run['id'])
@@ -323,9 +334,12 @@ class Management:
             raise ValueError('invalid_business_key')
         with self.transaction() as db:
             self._checked(db, run, now)
+            job = operations.task_record(db, run['task_id'])
+            if job['cancel_requested'] or job['pause_requested']:
+                raise LeaseError('cancelled' if job['cancel_requested'] else 'pause_requested')
             old = db.execute('SELECT * FROM dot_effects WHERE business_key=?', (business_key,)).fetchone()
             if old:
-                if old['digest'] != digest:
+                if old['digest'] != digest or old['task_id'] != run['task_id']:
                     raise ValueError('effect_conflict')
                 return dict(old)
             db.execute("""INSERT INTO dot_effects(business_key,run_id,task_id,digest,intent,status,created,updated)
@@ -339,7 +353,7 @@ class Management:
         with self.transaction() as db:
             self._checked(db, run, now)
             row = db.execute('SELECT * FROM dot_effects WHERE business_key=?', (business_key,)).fetchone()
-            if row is None or row['digest'] != digest:
+            if row is None or row['digest'] != digest or row['task_id'] != run['task_id']:
                 raise ValueError('effect_conflict')
             if row['status'] in ('done', 'failed'):
                 if row['status'] == status and row['receipt'] == receipt:
@@ -358,14 +372,18 @@ class Management:
             task_id = run['task_id']
             job = operations.task_record(db, task_id)
             stored = db.execute('SELECT checkpoint FROM dot_runs WHERE id=?', (run['id'],)).fetchone()['checkpoint']
-            if not closed or (checkpoint is None and stored is None):
-                return self._finish_tx(db, run, 'needs_review', None, 'pause_unconfirmed', False, now,
+            if closed and job['cancel_requested']:
+                return self._finish_tx(db, run, 'cancelled', None, 'cancelled', True, now,
+                                       generation=generation)
+            if not closed or not (checkpoint or stored):
+                return self._finish_tx(db, run, 'needs_review', None, 'pause_unconfirmed', closed, now,
                                        generation=generation)
             db.execute('''UPDATE dot_runs SET status='paused',lease_until=NULL,closed=1,
                 checkpoint=coalesce(?,checkpoint),updated=? WHERE id=?''', (checkpoint, now, run['id']))
             db.execute("UPDATE call_attempts SET outcome='paused',finished_at=? WHERE task_id=? AND run_id=? AND outcome='started'",
                        (now, task_id, run['id']))
             db.execute("UPDATE tasks SET status='paused',started=NULL WHERE id=?", (task_id,))
+            db.execute("UPDATE dot_schedule_windows SET status='paused' WHERE task_id=?", (task_id,))
             db.execute("UPDATE dot_task_meta SET pause_requested=0,paused_from='running',version=version+1 WHERE task_id=?",
                        (task_id,))
             db.execute("UPDATE dot_job_runs SET stage='paused',closed=1 WHERE run_id=?", (run['id'],))
@@ -389,13 +407,15 @@ class Management:
                        (body, run['task_id']))
             db.execute("UPDATE dot_schedule_windows SET status='blocked' WHERE task_id=?", (run['task_id'],))
             db.execute("UPDATE dot_job_runs SET stage='blocked',closed=1 WHERE run_id=?", (run['id'],))
+            db.execute("""UPDATE call_attempts SET outcome='blocked',finished_at=?
+                WHERE task_id=? AND run_id=? AND outcome='started'""", (now, run['task_id'], run['id']))
             return {'task_id': run['task_id'], 'status': 'blocked', 'run_id': run['id']}
 
     def finish(self, run, status, text=None, code=None, *, closed=True, generation=None, now=None):
         now = time.time() if now is None else now
         with self.transaction() as db:
             row = db.execute('SELECT * FROM dot_runs WHERE id=?', (run['id'],)).fetchone()
-            if row is None:
+            if row is None or row['task_id'] != run['task_id'] or row['lease_gen'] != run['lease_gen']:
                 raise LeaseError('stale_executor')
             if row['status'] in TERMINAL:
                 if row['status'] == status:
@@ -403,10 +423,21 @@ class Management:
                 raise LeaseError('already_finished')
             if row['status'] == 'paused' and status not in ('cancelled', 'needs_review', 'failed'):
                 raise LeaseError('stale_executor')
-            self._checked(db, row, now)
+            self._checked(db, run, now)
             if not closed and status in ('succeeded', 'cancelled'):
                 status, code = 'needs_review', code or 'close_unconfirmed'
             return self._finish_tx(db, run, status, text, code, closed, now, generation=generation)
+
+    def quarantine_expired(self, run, *, closed, generation=None):
+        """Only the supervisor can retire its own expired generation, never accept its output."""
+        with self.transaction() as db:
+            now = time.time()
+            row = db.execute("""SELECT r.* FROM dot_runs r JOIN tasks t ON t.id=r.task_id
+                WHERE r.id=? AND r.task_id=? AND r.lease_gen=? AND r.lease_until<=?
+                AND r.status='running' AND t.status='running'""",
+                (run['id'], run['task_id'], run['lease_gen'], now)).fetchone()
+            if row is not None:
+                self._finish_tx(db, row, 'needs_review', None, 'lease_expired', closed, now, generation)
 
     def _finish_tx(self, db, run, status, text, code, closed, now, generation=None):
         from ..core import outbox
@@ -450,10 +481,9 @@ class Management:
         """Return a provably uninvoked claim to the queue or honour cancellation."""
         now = time.time() if now is None else now
         with self.transaction() as db:
-            row = db.execute('SELECT * FROM dot_runs WHERE id=?', (run['id'],)).fetchone()
-            if row is None or row['status'] not in HELD:
-                raise LeaseError('stale_executor')
-            if row['lease_gen'] != run['lease_gen'] and row['status'] == 'running':
+            row = self._checked(db, run, now)
+            if not db.execute("""SELECT 1 FROM dot_job_runs WHERE run_id=? AND task_id=?
+                AND stage='claimed' AND attempt_id IS NULL""", (run['id'], run['task_id'])).fetchone():
                 raise LeaseError('stale_executor')
             return self._release_tx(db, row, now)
 
@@ -481,8 +511,14 @@ class Management:
                            (job['schedule_id'], job['schedule_window'])).fetchone()
         db.execute("UPDATE tasks SET status=?,started=NULL WHERE id=?",
                    ('deferred' if moved else 'queued', task_id))
-        db.execute("UPDATE dot_runs SET status='released',finished=?,updated=?,lease_until=NULL,closed=1 WHERE id=?",
-                   (now, now, run['id']))
+        # A resumed claim can lose the last budget slot before invocation.
+        # Keep its checkpoint eligible for the next lease, also after a restart.
+        if run['stage'] == 'resumed':
+            db.execute("""UPDATE dot_runs SET status='paused',stage='paused',updated=?,
+                lease_until=NULL,closed=1 WHERE id=?""", (now, run['id']))
+        else:
+            db.execute("UPDATE dot_runs SET status='released',finished=?,updated=?,lease_until=NULL,closed=1 WHERE id=?",
+                       (now, now, run['id']))
         db.execute('DELETE FROM dot_job_runs WHERE task_id=?', (task_id,))
         db.execute("UPDATE dot_schedule_windows SET status='queued' WHERE task_id=?", (task_id,))
         return {'task_id': task_id, 'status': 'queued'}

@@ -11,6 +11,7 @@ unconfirmed outcomes.
 
 import json
 import re
+import socket
 import subprocess
 import time
 
@@ -30,10 +31,11 @@ TOOLS = {
                                           'limit': {'type': 'integer', 'minimum': 1, 'maximum': 50}},
          'additionalProperties': False}),
     'vardnox_job_action': ('jobs',
-        'Request one allow-listed action on an exact registered job key and version. Unknown jobs, unregistered actions or arbitrary unit names are refused',
+        'Request a fixed action on a registered job key and version. For stop_current include the exact invocation_id from the service observation. Timer start/stop only changes runtime state.',
         {'type': 'object', 'properties': {
             'job_key': {'type': 'string', 'minLength': 1},
             'version': {'type': 'integer', 'minimum': 1},
+            'invocation_id': {'type': 'string', 'minLength': 1},
             'action': {'type': 'string', 'enum': list(ACTIONS)}},
          'required': ['job_key', 'version', 'action'], 'additionalProperties': False}),
 }
@@ -63,15 +65,21 @@ def _parse_show(text):
     return values
 
 
+def _local(entry):
+    return entry.get('host') in ('local', 'localhost', socket.gethostname())
+
+
 def observe(entry, runner=None):
     """Read current systemd state for one registered job (read-only)."""
+    if not _local(entry):
+        return {'status': 'unavailable', 'error': 'nonlocal_job_host'}
     runner = runner or systemctl
     unit = entry['unit']
     scope = entry['scope']
     if entry['unit_kind'] == 'timer':
         props = 'Id,ActiveState,SubState,UnitFileState,NextElapseUSecRealtime,LastTriggerUSec'
     else:
-        props = 'Id,ActiveState,SubState,MainPID,ExecMainStartTimestamp,ExecMainStatus,Result,ActiveEnterTimestamp,SubState'
+        props = 'Id,ActiveState,SubState,MainPID,InvocationID,ExecMainStartTimestamp,ExecMainStatus,Result,ActiveEnterTimestamp'
     cmd = (['--user'] if scope == 'user' else []) + ['show', unit, '--property=' + props]
     result = runner(cmd)
     if result.returncode != 0:
@@ -99,6 +107,8 @@ def observe(entry, runner=None):
         except ValueError:
             exit_status = None
         observed.update(service_running=data.get('ActiveState') == 'active',
+                        invocation_id=data.get('InvocationID') or None,
+                        process_stopped=data.get('MainPID') == '0',
                         main_pid=pid or None,
                         active_since=data.get('ActiveEnterTimestamp') or None,
                         exec_main_status=exit_status, result=data.get('Result') or None)
@@ -161,6 +171,7 @@ def sync(home, state, now=None):
                 state.db.execute('''UPDATE dot_external_jobs SET host=?,scope=?,unit=?,unit_kind=?,owner=?,actions=?,
                     version=version+1 WHERE job_key=?''',
                     (entry['host'], entry['scope'], entry['unit'], entry['unit_kind'], entry['owner'], actions, entry['key']))
+                state.db.execute('DELETE FROM dot_external_job_state WHERE job_key=?', (entry['key'],))
         for key in set(current) - keys:
             state.db.execute('DELETE FROM dot_external_jobs WHERE job_key=?', (key,))
             state.db.execute('DELETE FROM dot_external_job_state WHERE job_key=?', (key,))
@@ -210,10 +221,18 @@ def _verbs(entry, action):
     raise ValueError('action_not_allowed')
 
 
-def apply_action(entry, action, runner=None):
+def apply_action(entry, action, runner=None, *, invocation_id=None):
     """Attempt one allow-listed action; read back and classify the outcome."""
     runner = runner or systemctl
+    if not _local(entry):
+        raise ValueError('nonlocal_job_host')
     argv = _verbs(entry, action)
+    if action == 'stop_current':
+        before = observe(entry, runner)
+        if (not invocation_id or before.get('invocation_id') != invocation_id
+                or before.get('active_state') not in ('activating', 'active', 'reloading')):
+            return {'state': 'failed', 'detail': 'invocation_changed_or_unavailable',
+                    'applied': False, 'observation': before}
     result = runner(argv)
     if result.returncode == 124:
         return {'state': 'unconfirmed', 'detail': 'timeout', 'applied': None}
@@ -232,7 +251,9 @@ def apply_action(entry, action, runner=None):
 def _applied(entry, action, observed):
     if observed.get('status') != 'observed':
         return None
-    if action in ('pause_future', 'stop_current'):
+    if action == 'stop_current':
+        return observed.get('active_state') in ('inactive', 'failed') and observed.get('process_stopped')
+    if action == 'pause_future':
         return observed.get('active_state') in ('inactive', 'failed', 'dead')
     if action == 'resume_future':
         return observed.get('active_state') == 'active'
@@ -293,5 +314,5 @@ class Jobs:
         return {'jobs': result, 'observed_at': now}
 
 
-def perform_action(entry, action, runner=None):
-    return apply_action(entry, action, runner)
+def perform_action(entry, action, runner=None, *, invocation_id=None):
+    return apply_action(entry, action, runner, invocation_id=invocation_id)

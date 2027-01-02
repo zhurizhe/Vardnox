@@ -1,4 +1,4 @@
-"""Rehearsed lossless merge of multiple Vardnox sources into one V9 home.
+"""Rehearse a merge of multiple Vardnox sources into one inert V9 home.
 
 Sources may be stopped homes (including shared ``[task_queue]`` V7/V8 homes),
 or explicit SQLite snapshots. Sources are never modified. Identical records
@@ -6,7 +6,7 @@ or explicit SQLite snapshots. Sources are never modified. Identical records
 reported as conflicts and never overwritten; independent sources with the same
 ID get distinct new IDs. Ledgers are recorded per source and never summed.
 Imported work is inert: no schedule triggers, no pending approval or delivery
-can execute. Re-running merges into the same destination is idempotent.
+can execute. Unmapped execution evidence stays in the original source.
 """
 
 import argparse
@@ -42,7 +42,7 @@ def _digest(value):
     return hashlib.sha256(value if isinstance(value, bytes) else value.encode()).hexdigest()
 
 
-def _row_digest(row, ignore=('run_id',)):
+def _row_digest(row, ignore=()):
     data = {k: row[k] for k in sorted(row) if k not in ignore}
     return _digest(_json(data))
 
@@ -64,6 +64,8 @@ class Source:
             raise ValueError('invalid_source_field')
         self.label = spec['label']
         self.origin = spec.get('origin', spec['label'])
+        if not all(isinstance(value, str) and value.strip() for value in (self.label, self.origin)):
+            raise ValueError('invalid_source_identity')
         if spec.get('home') is not None and spec.get('database') is not None:
             raise ValueError('source_needs_one_path')
         if spec.get('database') is not None:
@@ -116,6 +118,10 @@ class Source:
         return target
 
 
+class SourceConflict(Exception):
+    """Stop a divergent import before linking its children to existing records."""
+
+
 class Importer:
     def __init__(self, db, report, now):
         self.db = db
@@ -132,19 +138,19 @@ class Importer:
         self.report.setdefault('_maps', {}).setdefault(kind, {})[old_id] = new_id
 
     def existing_map(self, source, kind, old_id):
-        return self.db.execute("SELECT * FROM dot_source_map WHERE source=? AND kind=? AND old_id=? AND status='imported'",
+        return self.db.execute("SELECT * FROM dot_source_map WHERE source=? AND kind=? AND old_id=?",
                                (source, kind, old_id)).fetchone()
 
     def conflict(self, source, kind, old_id, existing, digest):
         self.db.execute('''INSERT INTO dot_source_map(source,kind,old_id,new_kind,new_id,digest,status,imported)
             VALUES(?,?,?,?,?,?,'conflict',?) ON CONFLICT(source,kind,old_id) DO UPDATE SET
             digest=excluded.digest,status='conflict',imported=excluded.imported''',
-                        (source, kind, old_id, existing['new_kind'], existing['new_id'], digest, self.now))
+                        (source, kind, old_id, existing['new_kind'], existing['new_id'], existing['digest'], self.now))
         self.report['conflicts'].append({
             'source': source, 'kind': kind, 'old_id': old_id,
             'existing_kind': existing['new_kind'], 'existing_id': existing['new_id'],
             'existing_digest': existing['digest'], 'conflicting_digest': digest,
-            'resolution': 'kept existing; conflicting version isolated, not merged',
+            'resolution': 'kept existing; isolated this source update pending reconciliation',
         })
 
     def insert_row(self, table, row, *, keep_id=False, overrides=None):
@@ -263,20 +269,41 @@ def _import_into(home, source_specs, now, fresh):
         ],
     }
     try:
-        with tempfile.TemporaryDirectory(prefix='.dot-src-', dir=home.parent) as temp:
-            for spec in source_specs:
-                snapshot = spec.snapshot(Path(temp) / (spec.label.replace('/', '_') + '.sqlite3'))
+        if not fresh:
+            previous = json.loads(assets._read(home, IMPORT_REPORT))
+            report['sources'] = previous['sources']
+            report['conflicts'] = previous['conflicts']
+            report['imported'] = previous.get('imported', {})
+            report['unmapped'] = [item for item in previous['unresolved'] if item not in report['conflicts']]
+        with tempfile.TemporaryDirectory(prefix='.dot-src-', dir=home.parent) as temp, state.write_transaction():
+            if not fresh and portable._inventory(db) != previous['destination_inventory']:
+                raise ValueError('destination_changed: preserve increments before reimport')
+            for index, spec in enumerate(source_specs):
+                for item in report['sources']:
+                    if item['label'] == spec.label and item['origin'] != spec.origin:
+                        raise ValueError('source_origin_changed')
+                    if item['origin'] != spec.origin and Path(item['database']).resolve() == spec.database.resolve():
+                        raise ValueError('shared_database_requires_same_origin')
+                snapshot = spec.snapshot(Path(temp) / f'{index}.sqlite3')
                 with closing(sqlite3.connect(snapshot)) as src:
                     src.row_factory = sqlite3.Row
                     version = src.execute('PRAGMA user_version').fetchone()[0]
                     if version not in (7, 8, 9):
                         raise ValueError('Unsupported source schema: ' + str(version))
+                    report['sources'] = [item for item in report['sources'] if item['label'] != spec.label]
                     report['sources'].append({'label': spec.label, 'origin': spec.origin,
                                               'schema': version, 'database': str(spec.database)})
-                    with state.write_transaction():
+                    if any(item['source'] == spec.label for item in report['conflicts']):
+                        continue
+                    db.execute('SAVEPOINT source_import')
+                    try:
                         _import_source(db, src, spec, version, report, now)
+                    except SourceConflict as conflict:
+                        db.execute('ROLLBACK TO source_import')
+                        Importer(db, report, now).conflict(spec.label, *conflict.args)
+                    finally:
+                        db.execute('RELEASE source_import')
             report['ledger'] = _select_ledgers(db, report)
-        with state.write_transaction():
             _apply_readonly(db, report)
     finally:
         state.db.close()
@@ -287,35 +314,41 @@ def _import_into(home, source_specs, now, fresh):
 
 def _import_source(db, src, spec, version, report, now):
     tables = set(_tables(src))
+    # These histories have no safe cross-source replay or ID mapping yet.
+    # Never issue a clean reconciliation report merely because tasks copied.
+    for table in ('dot_runs', 'dot_effects', 'dot_script_runs', 'dot_approvals',
+                  'dot_external_job_ops', 'run_baselines'):
+        if table in tables:
+            count = src.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+            if count:
+                item = dict(source=spec.label, table=table, count=count, resolution='retained_in_source')
+                unresolved = report.setdefault('unmapped', [])
+                unresolved[:] = [r for r in unresolved
+                                 if (r.get('source'), r.get('table')) != (spec.label, table)]
+                unresolved.append(item)
     imp = Importer(db, report, now)
     maps = report.setdefault('_maps', {})
-    maps.clear()  # mappings are per source; cross-source dedupe uses global digests
-    # Global digest index in db_source_map is per (source, kind, old_id); for
-    # cross-origin dedupe we compare against already imported mappings by digest.
-    def cross_origin(kind, digest):
-        return db.execute("SELECT new_kind,new_id FROM dot_source_map WHERE kind=? AND digest=? AND status='imported' LIMIT 1",
-                          (kind, digest)).fetchone()
+    maps.clear()
+    # Only copies with a declared common origin can share an object identity.
+    siblings = {item['label'] for item in report['sources'] if item['origin'] == spec.origin}
+    pending_scripts = []
 
     def mapped_identity(table, row):
         digest = _row_digest(row)
-        old_id = row.get('id')
-        existing = imp.existing_map(spec.label, table, old_id) if old_id is not None else None
-        if existing is not None:
-            if existing['digest'] == digest and existing['status'] == 'imported':
-                maps.setdefault(table, {})[old_id] = existing['new_id']
-                return existing['new_id'], digest, True
-            if existing['digest'] != digest and existing['status'] == 'imported':
-                imp.conflict(spec.label, table, old_id, existing, digest)
-                maps.setdefault(table, {})[old_id] = existing['new_id']
-                return existing['new_id'], digest, True
-        if existing is not None and existing['status'] == 'conflict':
-            return existing['new_id'], digest, True
-        other = cross_origin(table, digest)
-        if other is not None:
-            imp.record_map(spec.label, table, old_id, digest, other['new_kind'], other['new_id'])
-            maps.setdefault(table, {})[old_id] = other['new_id']
-            return other['new_id'], digest, True
-        return None, digest, False
+        old_id = row['id']
+        existing = imp.existing_map(spec.label, table, old_id)
+        if existing is None and len(siblings) > 1:
+            candidates = db.execute("""SELECT * FROM dot_source_map WHERE kind=? AND old_id=?
+                AND status='imported' ORDER BY source""", (table, old_id))
+            existing = next((r for r in candidates if r['source'] in siblings), None)
+        if existing is None:
+            return None, digest, False
+        if existing['status'] == 'conflict' or existing['digest'] != digest:
+            raise SourceConflict(table, old_id, existing, digest)
+        elif existing['source'] != spec.label:
+            imp.record_map(spec.label, table, old_id, digest, existing['new_kind'], existing['new_id'])
+        maps.setdefault(table, {})[old_id] = existing['new_id']
+        return existing['new_id'], digest, True
 
     # 1. inbox
     if 'dot_inbox' in tables:
@@ -366,8 +399,10 @@ def _import_source(db, src, spec, version, report, now):
             meta = dict(row)
             meta['schedule_id'] = new_sid
             meta['status'] = 'paused'
-            if meta.get('script_version') and 'dot_script_versions' in tables:
-                meta['script_version'] = _script_version_map(src, db, meta['script_version'])
+            meta['origin_inbox'] = maps.get('dot_inbox', {}).get(meta.get('origin_inbox'), 0)
+            if meta.get('script_version'):
+                pending_scripts.append(('dot_schedule_meta', 'schedule_id', new_sid, meta['script_version']))
+                meta['script_version'] = None
             meta['allow_scripts'] = 0
             meta['on_exception'] = 0
             imp.insert_row('dot_schedule_meta', meta)
@@ -430,6 +465,61 @@ def _import_source(db, src, spec, version, report, now):
             new_id = imp.insert_row('plans', row, keep_id=False)
             imp.record_map(spec.label, 'plans', orig['id'], digest, 'plans', new_id)
             maps.setdefault('plans', {})[orig['id']] = new_id
+    # 4. tasks + metadata + owners + windows
+    # Resolve the two-way tasks/runs link after both sides have new IDs.
+    pending_runs = []
+    if 'tasks' in tables:
+        tmap = maps.setdefault('tasks', {})
+        dot_meta = {r['task_id']: dict(r) for r in _select_source(src, 'dot_task_meta')} if 'dot_task_meta' in tables else {}
+        for row in _select_source(src, 'tasks'):
+            orig = dict(row)
+            new_id, digest, skip = mapped_identity('tasks', orig)
+            if skip:
+                tmap[orig['id']] = new_id
+                continue
+            row = dict(orig)
+            row['schedule_id'] = remap('schedules', 'id', row.get('schedule_id'))
+            row['run_id'] = None
+            terminal = row['status'] in ('succeeded', 'failed', 'cancelled')
+            if not terminal:
+                row['status'] = 'needs_review'
+                row['error_code'] = 'imported_review'
+            new_id = imp.insert_row('tasks', row, keep_id=False)
+            imp.record_map(spec.label, 'tasks', orig['id'], digest, 'tasks', new_id)
+            tmap[orig['id']] = new_id
+            if orig.get('run_id') is not None:
+                pending_runs.append((new_id, orig['run_id']))
+            meta = dot_meta.get(orig['id'])
+            if meta is not None:
+                meta = dict(meta)
+                meta['task_id'] = new_id
+                meta['cancel_requested'] = 0
+                meta['pause_requested'] = 0
+                meta['origin_inbox'] = maps.get('dot_inbox', {}).get(meta.get('origin_inbox'), 0)
+                if meta.get('script_version'):
+                    pending_scripts.append(('dot_task_meta', 'task_id', new_id, meta['script_version']))
+                    meta['script_version'] = None
+                meta['allow_scripts'] = 0
+                meta['on_exception'] = 0
+                meta['asset_refs'] = '{}'
+                imp.insert_row('dot_task_meta', meta)
+            else:
+                imp.insert_row('dot_task_meta', {'task_id': new_id, 'notify': 'always',
+                                                 'origin_inbox': 0, 'execution_mode': 'harness'})
+        if 'dot_schedule_windows' in tables:
+            for row in _select_source(src, 'dot_schedule_windows'):
+                new_sid = maps.get('schedules', {}).get(row['schedule_id'])
+                if new_sid is None:
+                    continue
+                row = dict(row)
+                row['schedule_id'] = new_sid
+                row['task_id'] = remap('tasks', 'id', row.get('task_id'))
+                if row['status'] not in ('succeeded', 'failed', 'cancelled'):
+                    row['status'] = 'needs_review'
+                db.execute('INSERT OR IGNORE INTO dot_schedule_windows VALUES(?,?,?,?,?,?)',
+                           (row['schedule_id'], row['original_due'], row['due'], row['schedule_version'],
+                            row['task_id'], row['status']))
+
     if 'runs' in tables:
         for row in _select_source(src, 'runs'):
             orig = dict(row); new_id, digest, skip = mapped_identity('runs', orig)
@@ -440,7 +530,8 @@ def _import_source(db, src, spec, version, report, now):
             row['goal_id'] = remap('goals', 'id', row.get('goal_id'))
             row['saved_plan_id'] = remap('saved_plans', 'id', row.get('saved_plan_id'))
             row['rule_id'] = remap('delegation_rules', 'id', row.get('rule_id'))
-            row['task_id'] = remap('tasks', 'id', row.get('task_id'))
+            if row.get('task_id') is not None:
+                row['task_id'] = maps['tasks'][row['task_id']]
             row['status'] = 'needs_review'
             new_id = imp.insert_row('runs', row, keep_id=False)
             imp.record_map(spec.label, 'runs', orig['id'], digest, 'runs', new_id)
@@ -477,57 +568,8 @@ def _import_source(db, src, spec, version, report, now):
             imp.record_map(spec.label, 'triggers', orig['id'], digest, 'triggers', new_id)
             maps.setdefault('triggers', {})[orig['id']] = new_id
 
-    # 4. tasks + metadata + owners + windows
-    pending_windows = []
-    pending_owners = []
-    if 'tasks' in tables:
-        tmap = maps.setdefault('tasks', {})
-        dot_meta = {r['task_id']: dict(r) for r in _select_source(src, 'dot_task_meta')} if 'dot_task_meta' in tables else {}
-        for row in _select_source(src, 'tasks'):
-            orig = dict(row)
-            new_id, digest, skip = mapped_identity('tasks', orig)
-            if skip:
-                tmap[orig['id']] = new_id
-                continue
-            row = dict(orig)
-            row['schedule_id'] = remap('schedules', 'id', row.get('schedule_id'))
-            row['run_id'] = remap('runs', 'id', row.get('run_id'))
-            terminal = row['status'] in ('succeeded', 'failed', 'cancelled')
-            if not terminal:
-                row['status'] = 'needs_review'
-                row['error_code'] = 'imported_review'
-            new_id = imp.insert_row('tasks', row, keep_id=False)
-            imp.record_map(spec.label, 'tasks', orig['id'], digest, 'tasks', new_id)
-            tmap[orig['id']] = new_id
-            meta = dot_meta.get(orig['id'])
-            if meta is not None:
-                meta = dict(meta)
-                meta['task_id'] = new_id
-                meta['cancel_requested'] = 0
-                meta['pause_requested'] = 0
-                meta['origin_inbox'] = remap('dot_inbox', 'id', meta.get('origin_inbox'))
-                if meta.get('script_version') and 'dot_script_versions' in tables:
-                    meta['script_version'] = _script_version_map(src, db, meta['script_version'])
-                meta['allow_scripts'] = 0
-                meta['on_exception'] = 0
-                meta['asset_refs'] = '{}'
-                imp.insert_row('dot_task_meta', meta)
-            else:
-                imp.insert_row('dot_task_meta', {'task_id': new_id, 'notify': 'always',
-                                                 'origin_inbox': 0, 'execution_mode': 'harness'})
-        if 'dot_schedule_windows' in tables:
-            for row in _select_source(src, 'dot_schedule_windows'):
-                new_sid = maps.get('schedules', {}).get(row['schedule_id'])
-                if new_sid is None:
-                    continue
-                row = dict(row)
-                row['schedule_id'] = new_sid
-                row['task_id'] = remap('tasks', 'id', row.get('task_id'))
-                if row['status'] not in ('succeeded', 'failed', 'cancelled'):
-                    row['status'] = 'needs_review'
-                db.execute('INSERT OR IGNORE INTO dot_schedule_windows VALUES(?,?,?,?,?,?)',
-                           (row['schedule_id'], row['original_due'], row['due'], row['schedule_version'],
-                            row['task_id'], row['status']))
+    for task_id, old_run in pending_runs:
+        db.execute('UPDATE tasks SET run_id=? WHERE id=?', (maps['runs'][old_run], task_id))
 
     # 5. ownership (dot_owners / dot_delivery_owners)
     if 'dot_owners' in tables:
@@ -536,12 +578,10 @@ def _import_source(db, src, spec, version, report, now):
             table = {'task': 'tasks', 'schedule': 'schedules', 'rule': 'delegation_rules'}.get(kind)
             if table is None:
                 continue
-            new_id = maps.get(table, {}).get(record_id, record_id)
-            try:
+            new_id = maps.get(table, {}).get(record_id)
+            if new_id is not None:
                 db.execute('INSERT OR IGNORE INTO dot_owners VALUES(?,?,?,?)',
                            (kind, new_id, row['owner'], row['scope']))
-            except sqlite3.Error:
-                continue
     if 'dot_owners' not in tables:
         # Legacy V7 rows become visible to the local owner as read-only history.
         for table, kind in (('tasks', 'task'), ('schedules', 'schedule')):
@@ -603,13 +643,10 @@ def _import_source(db, src, spec, version, report, now):
             maps.setdefault('dot_memory_versions', {})[orig['id']] = new_id
     if 'dot_script_versions' in tables:
         for row in _select_source(src, 'dot_script_versions'):
-            orig = dict(row); new_id, digest, skip = mapped_identity('dot_script_versions', orig)
-            if skip:
-                maps.setdefault('dot_script_versions', {})[orig['id']] = new_id
-                continue
-            row = dict(orig)
-            row['task_id'] = remap('tasks', 'id', row.get('task_id'))
-            row['origin_inbox'] = remap('dot_inbox', 'id', row.get('origin_inbox'))
+            old_version = row['version']
+            if row.get('task_id') is not None:
+                row['task_id'] = maps['tasks'][row['task_id']]
+            row['origin_inbox'] = maps.get('dot_inbox', {}).get(row.get('origin_inbox'), 0)
             row['validated_run'] = None
             row['input'] = None
             content = {k: row.get(k) for k in ('owner', 'scope', 'task_id', 'name', 'description', 'code', 'input', 'data_ref')}
@@ -622,7 +659,14 @@ def _import_source(db, src, spec, version, report, now):
                        (row['version'], row['owner'], row['scope'], row['task_id'], row['origin_inbox'],
                         row['name'], row['description'], row['code'], row['input'], row['data_ref'],
                         row['digest'], row['created']))
-            maps.setdefault('dot_script_versions', {})[orig['id']] = version
+            maps.setdefault('dot_script_versions', {})[old_version] = version
+    for table, key, ident, old_version in pending_scripts:
+        mapped = maps.get('dot_script_versions', {}).get(old_version)
+        if mapped is None:
+            report.setdefault('unmapped', []).append(dict(source=spec.label, kind=table, id=ident,
+                                                          missing_script=old_version))
+        else:
+            db.execute(f'UPDATE {table} SET script_version=? WHERE {key}=?', (mapped, ident))
 
     # 7. deliveries (never replay pending/uncertain sends)
     if 'deliveries' in tables:
@@ -633,6 +677,7 @@ def _import_source(db, src, spec, version, report, now):
                 dmap[orig['id']] = new_id
                 continue
             row = dict(orig)
+            row['task_id'] = remap('tasks', 'id', row.get('task_id'))
             existing = db.execute('''SELECT id FROM deliveries WHERE app_id=? AND team_id=? AND user_id=?
                 AND bot_id=? AND COALESCE(event_id,'')=? AND COALESCE(task_id,0)=? AND category=? AND version=?''',
                                   (row['app_id'], row['team_id'], row['user_id'], row['bot_id'],
@@ -642,7 +687,6 @@ def _import_source(db, src, spec, version, report, now):
                 imp.record_map(spec.label, 'deliveries', orig['id'], digest, 'deliveries', existing[0])
                 dmap[orig['id']] = existing[0]
                 continue
-            row['task_id'] = remap('tasks', 'id', row.get('task_id'))
             if row['state'] in ('pending', 'sending'):
                 row['state'] = 'unconfirmed'
                 row['reason'] = row.get('reason') or 'imported_not_sent'
@@ -712,24 +756,6 @@ def _import_source(db, src, spec, version, report, now):
     }
 
 
-def _script_version_map(src, db, old_version):
-    """Map a source script version to the inert imported version digest."""
-    tables = set(_tables(src))
-    if 'dot_script_versions' not in tables:
-        return None
-    row = src.execute('SELECT * FROM dot_script_versions WHERE version=?', (old_version,)).fetchone()
-    if row is None:
-        return None
-    row = dict(row)
-    from .scripts import _digest as sdigest, _json as sjson
-    content = {k: row.get(k) for k in ('owner', 'scope', 'task_id', 'name', 'description', 'code', 'input', 'data_ref')}
-    # task_id may have been remapped for the same source; the digest changes
-    # with it, so look up by name/code instead of trusting validation.
-    candidates = db.execute('SELECT version FROM dot_script_versions WHERE name=? AND code=? ORDER BY created DESC',
-                            (row['name'], row['code'])).fetchall()
-    return candidates[0][0] if candidates else None
-
-
 def _select_ledgers(db, report):
     """Maximum per-day usage per ledger; copied ledgers are never added."""
     result = {}
@@ -767,6 +793,9 @@ def _apply_readonly(db, report):
         if table in legitimate:
             maximum = db.execute(f'SELECT coalesce(max(id),0) FROM "{table}"').fetchone()[0]
             if maximum:
+                # Refresh the bound in the same transaction as the incremental import.
+                for event in ('update', 'delete'):
+                    db.execute(f'DROP TRIGGER IF EXISTS "portable_{table}_{event}"')
                 portable._readonly(db, table, f'OLD.id<={maximum}')
     report.pop('_readonly', None)
 
@@ -779,9 +808,18 @@ def rollback_merge(destination, original_source, *, now=None):
     if not (destination / IMPORT_REPORT).is_file():
         raise ValueError('Not a merge home')
     report = json.loads(assets._read(destination, IMPORT_REPORT).decode())
-    database = destination / 'tasks/state.sqlite3'
-    with closing(sqlite3.connect(database)) as db:
-        current = portable._inventory(db)
+    try:
+        source = Source({'label': 'rollback', 'home' if original_source.is_dir() else 'database': original_source})
+        if not source.database.is_file() or not any(
+                source.database.resolve() == Path(item['database']).resolve() for item in report['sources']):
+            raise ValueError('source_mismatch')
+        with closing(sqlite3.connect(source.database.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('SELECT id FROM tasks LIMIT 1').fetchone()
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise ValueError('rollback_source_unverified') from exc
+    # Compare the inventory taken under the freeze lock, not a prior sample.
+    receipt = portable.freeze(destination)
+    current = receipt['inventory']
     baseline = report.get('destination_inventory', {})
     increments = []
     for table, item in current.items():
@@ -795,15 +833,14 @@ def rollback_merge(destination, original_source, *, now=None):
             increments.append({'table': table, 'count_before': previous['count'],
                                'count_after': item['count'], 'changed': True,
                                'new_rows': additions})
-    receipt = portable.freeze(destination)
     if increments:
         return {'restored': False, 'destination_frozen': True, 'increments': increments,
                 'original_source': str(original_source), 'receipt': receipt,
                 'action': 'destination preserved read-only; original facts untouched; reconcile new objects before any re-enable'}
     return {'restored': True, 'destination_frozen': True, 'increments': [],
-            'original_source': str(original_source), 'original_writable': True,
+            'original_source': str(original_source), 'original_writable': None,
             'receipt': receipt,
-            'action': 'no post-merge increments; original source remains the single writer'}
+            'action': 'rehearsal only: source readable, no post-merge increments; writer state not verified'}
 
 
 def _table_additions(destination, baseline, current, table):

@@ -155,7 +155,8 @@ class Toolbox:
         visible = self.visible_tasks()
         workers = [dict(r) for r in self.state.db.execute("SELECT role,state,heartbeat,connection,current_task,task_deadline,progress FROM service_status")]
         for worker in workers:
-            if worker['current_task'] not in visible:
+            if (worker['current_task'] not in visible
+                    or not self._can_read_result('task', worker['current_task'])):
                 worker.update(current_task=None, task_deadline=None, progress=None, redacted=True)
         return {"execution_enabled": config.get("execution_enabled") is True,
                 "dot_enabled": store.enabled(config), "local_attempts": used,
@@ -183,7 +184,8 @@ class Toolbox:
                 continue
             if status is not None and row['status'] != status:
                 continue
-            if keyword is not None and keyword.lower() not in (row['task'] or '').lower():
+            readable = self._can_read_result('task', row['id'])
+            if keyword is not None and (not readable or keyword.lower() not in (row['task'] or '').lower()):
                 continue
             if source == 'legacy' and operations.task_record(db, row['id']) is not None:
                 continue
@@ -192,7 +194,7 @@ class Toolbox:
             if source not in (None, 'legacy', 'dot'):
                 raise ValueError('invalid_arguments')
             record = operations.task_record(db, row['id']) or {**dict(row), "read_only": True}
-            if not self._can_read_result('task', row['id']):
+            if not readable:
                 record = self._metadata_only(record, 'task')
             records.append(record)
         page, next_cursor = _page(records, cursor, limit)
@@ -205,7 +207,7 @@ class Toolbox:
             return None
         managed = operations.task_record(db, ident)
         if managed is None:
-            return {**dict(row), "read_only": True}
+            managed = {**dict(row), "read_only": True}
         if not self._can_read_result('task', ident):
             return self._metadata_only(managed, 'task')
         record = dict(managed)
@@ -260,7 +262,9 @@ class Toolbox:
                     effective = managed_row['status'] if managed_row else ('active' if row['enabled'] else 'paused')
                     if effective != status:
                         continue
-                if keyword is not None and keyword.lower() not in (row['task'] or '').lower():
+                readable = self._can_read_result(kind_name, row['id'])
+                title = row['task'] if kind_name == 'schedule' else row['goal_text']
+                if keyword is not None and (not readable or keyword.lower() not in (title or '').lower()):
                     continue
                 managed = operations.schedule_record(db, row['id']) if kind_name == "schedule" else None
                 if managed:
@@ -282,7 +286,7 @@ class Toolbox:
                         record['task'] = row['task']
                 record['source'] = table
                 record['read_only'] = managed is None
-                if not self._can_read_result(kind_name, row['id']):
+                if not readable:
                     record = self._metadata_only(record, kind_name)
                 records.append(record)
         records.sort(key=lambda r: (r['id'], r['source']), reverse=True)
@@ -305,15 +309,14 @@ class Toolbox:
                 continue
             record = dict(row)
             if not self._can_read_result('task', row['task_id']):
-                record.pop('result', None)
-                record.pop('checkpoint', None)
+                record = self._metadata_only(record, 'task')
             record['source'] = 'dot_runs'
             records.append(record)
         result = {}
         page, next_cursor = _page(records, cursor, limit)
         result['runs'] = page
         result['next_cursor'] = next_cursor
-        if task_id is not None:
+        if task_id is not None and task_id in visible and self._can_read_result('task', task_id):
             result['legacy_runs'] = [dict(r) for r in db.execute(
                 "SELECT id,task_id,status,created,updated,error_code FROM runs WHERE task_id=? ORDER BY id DESC", (task_id,))]
         return result
@@ -338,6 +341,8 @@ class Toolbox:
             if id is not None and row['id'] != id:
                 continue
             if state is not None and row['state'] != state:
+                continue
+            if task_id is not None and row['task_id'] != task_id:
                 continue
             if not (row['task_id'] in visible or row['id'] in own):
                 continue

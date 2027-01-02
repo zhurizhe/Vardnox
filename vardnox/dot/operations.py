@@ -12,7 +12,7 @@ import json
 import time
 
 from ..core.governance import read_config
-from . import calendar, store
+from . import access, calendar, store
 
 
 INTEGER = {'type': 'integer', 'minimum': 1}
@@ -185,13 +185,24 @@ class Operations:
         return result
 
     def owned(self, kind, ident):
-        if not self.db.execute('SELECT 1 FROM dot_owners WHERE kind=? AND record_id=? AND owner=? AND scope=?',
-                               (kind, ident, self.box.owner, self.box.scope)).fetchone():
+        if not access.can_access(self.db, self.box.owner, self.box.scope, kind, ident, 'manage'):
             raise ValueError('object_not_visible')
         row = task_record(self.db, ident) if kind == 'task' else schedule_record(self.db, ident)
         if not row:
             raise ValueError('legacy_object_read_only')
         return row
+
+    def target_scope(self, kind, ident):
+        return self.db.execute('SELECT owner,scope FROM dot_owners WHERE kind=? AND record_id=?',
+                               (kind, ident)).fetchone()
+
+    def updated_refs(self, kind, ident, request, refs):
+        # A management DM can edit a thread object but must not lend it data.
+        from .assets import validate_refs
+        target = tuple(self.target_scope(kind, ident))
+        if target != (request['owner'], request['scope']):
+            validate_refs(self.home, self.state, request['owner'], request['scope'], refs)
+        return json.dumps(validate_refs(self.home, self.state, *target, refs), sort_keys=True)
 
     def current(self, kind, args):
         row = self.owned(kind, args['id'])
@@ -218,6 +229,8 @@ class Operations:
         action = args['action']
         status = before['status']
         changed = False
+        if status == 'running' and before['cancel_requested'] and action != 'cancel':
+            raise ValueError('cancellation_pending')
         if action == 'supplement':
             if not args.get('text'):
                 raise ValueError('supplement_requires_text')
@@ -226,7 +239,7 @@ class Operations:
                 changed = True
         elif action == 'cancel':
             if status not in ('succeeded', 'failed', 'cancelled', 'needs_review') and not before['cancel_requested']:
-                self.db.execute('UPDATE dot_task_meta SET cancel_requested=1,version=version+1 WHERE task_id=?', (ident,))
+                self.db.execute('UPDATE dot_task_meta SET cancel_requested=1,pause_requested=0,version=version+1 WHERE task_id=?', (ident,))
                 if status != 'running':
                     self.db.execute("UPDATE tasks SET status='cancelled',finished=? WHERE id=?", (now, ident))
                     self.db.execute("UPDATE dot_schedule_windows SET status='cancelled' WHERE task_id=?", (ident,))
@@ -247,9 +260,7 @@ class Operations:
             if 'due' in fields:
                 fields['due'] = calendar.number(fields['due'])
             if 'asset_refs' in fields:
-                from .assets import validate_refs
-                refs = validate_refs(self.home, self.state, request['owner'], request['scope'], fields['asset_refs'])
-                fields['asset_refs'] = json.dumps(refs, sort_keys=True)
+                fields['asset_refs'] = self.updated_refs('task', ident, request, fields['asset_refs'])
             for key, value in fields.items():
                 if key in ('task', 'due'):
                     self.db.execute(f'UPDATE tasks SET {key}=? WHERE id=?', (value, ident))
@@ -356,9 +367,7 @@ class Operations:
                 raise ValueError('changes_required')
             fields.update(changes)
             if 'asset_refs' in changes:
-                from .assets import validate_refs
-                refs = validate_refs(self.home, self.state, request['owner'], request['scope'], changes['asset_refs'])
-                fields['asset_refs'] = json.dumps(refs, sort_keys=True)
+                fields['asset_refs'] = self.updated_refs('schedule', before['id'], request, changes['asset_refs'])
             # next_due also records a future start or an unprocessed window.
             # Non-calendar edits must not re-anchor it to the edit time.
             if any(fields[k] != before[k] for k in ('kind', 'spec', 'timezone', 'fold')):
@@ -382,7 +391,7 @@ class Operations:
             status = 'cancelled'
         if action in ('modify', 'resume'):
             from .scripts import binding
-            binding(self.home, self.db, request['owner'], request['scope'], fields)
+            binding(self.home, self.db, *self.target_scope('schedule', before['id']), fields)
         changed = status != before['status'] or any(fields[k] != before[k] for k in fields)
         queued, claimed = [], []
         if changed:
@@ -508,6 +517,8 @@ class Operations:
                 raise ValueError('version_conflict')
             if args['action'] not in jobs.allowed_actions(entry):
                 raise ValueError('action_not_allowed')
+            if args['action'] == 'stop_current' and not args.get('invocation_id'):
+                raise ValueError('invocation_required')
             receipt_id = self.db.execute('''INSERT INTO dot_operations(inbox_id,call_id,name,digest,receipt,created)
                 VALUES(?,?,?,?,?,?)''', (request['id'], call_id, 'vardnox_job_action', digest, '{}', time.time())).lastrowid
             self.db.execute('INSERT INTO dot_operation_calls VALUES(?,?,?)', (request['id'], call_id, receipt_id))
@@ -523,7 +534,7 @@ class Operations:
                 (entry['job_key'], args['action'], digest, request['id'], None,
                  json.dumps(before, ensure_ascii=False) if before else None, time.time(), time.time())).lastrowid
         try:
-            outcome = jobs.apply_action(entry, args['action'])
+            outcome = jobs.apply_action(entry, args['action'], invocation_id=args.get('invocation_id'))
         except ValueError as exc:
             outcome = {'state': 'failed', 'detail': str(exc), 'applied': False}
         now = time.time()

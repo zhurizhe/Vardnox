@@ -152,6 +152,37 @@ research_user = "fakeresearch"
                          ('succeeded', 1, 1, 'remote progress'))
         self.assertEqual(self.state.db.execute('SELECT COUNT(*) FROM call_attempts WHERE task_id=?', (task,)).fetchone()[0], 1)
 
+    def test_rejected_nested_script_does_not_orphan_the_research_queue(self):
+        self.config_path.write_text(self.config_path.read_text().replace(
+            '["tasks", "schedules"]', '["tasks", "schedules", "scripts"]'))
+        self.start()
+        self.spawn_executor('research', self.research_sock)
+        ident = store.ingest(self.home, self.state, self.owner, 'main', 'ev-script', 'work', thread_ts='1.1')
+        self.state.db.execute("UPDATE dot_inbox SET status='running' WHERE id=?", (ident,))
+        box = Toolbox(self.home, self.state, self.owner, 'main', inbox_id=ident, branch=1)
+        task = box.dispatch('vardnox_task_submit', {'task': 'test', 'allow_scripts': True}, 'one')['after']['id']
+        other = box.dispatch('vardnox_task_submit', {'task': 'next'}, 'two')['after']['id']
+        self.state.db.execute("UPDATE dot_inbox SET status='completed' WHERE id=?", (ident,))
+
+        replies = []
+
+        def nested(app, dispatch, cb):
+            saved = dispatch('vardnox_script_save', dict(name='check', description='check', code='pass'), 'save')
+            replies.append(dispatch('vardnox_script_test', {'version': saved['version']}, 'test'))
+
+        with patch('vardnox.dot.native.open_server', side_effect=self.fake_native('research', nested)):
+            self.assertEqual(background.process_one(self.home, self.state), task)
+        row = self.state.db.execute('SELECT receipt FROM dot_script_runs WHERE task_id=?', (task,)).fetchone()
+        receipt = json.loads(row[0])
+        self.assertEqual(replies, [receipt])
+        self.assertEqual((receipt['status'], receipt['error'], receipt['closed']), ('failed', 'executor_busy', True))
+        self.assertEqual(operations.task_record(self.state.db, task)['process_closed'], 1)
+        self.assertEqual(background.process_one(self.home, self.state, executors={'harness': lambda ctx: 'ok'}), other)
+
+        with patch.object(executors.ExecutorServer, 'drive', side_effect=NativeError('executor_busy')):
+            remote = executors.run_script(self.home, {}, 1, {'version': 'v'}, b'{}', 1, lambda: None)
+        self.assertFalse(remote['closed'])
+
     def test_fail_closed_without_connected_executor_and_wrong_uid_rejected(self):
         self.start()
         # No executor connected yet: chat turn fails rather than running locally.

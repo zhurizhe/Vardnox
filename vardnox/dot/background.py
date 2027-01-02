@@ -241,10 +241,11 @@ def run_native(context, *, prompt=None):
                                        prompt if prompt is not None else job['task'] + job['supplement'],
                                        None, ctx.specs(), instructions, ctx.timeout,
                                        ctx.dispatch, ctx.control, ctx.started)
-            ctx.closed = True
-        except NativeError:
+            ctx.closed = getattr(ctx, 'scripts_closed', True)
+        except NativeError as exc:
             # A lost executor connection is not stop evidence.
             ctx.closed = (getattr(ctx, 'scripts_closed', True)
+                          and exc.code not in ('needs_review', 'timeout', 'invalid_reply')
                           and (ctx.stop_reason or '') not in ('needs_review',))
             raise
         return reply.text
@@ -314,7 +315,11 @@ def process_one(home, state, *, generation=None, stop=None, executors=None):
                 # The foreground may reserve the final shared attempt after claim.
                 run_row = state.db.execute('SELECT stage,attempt_id FROM dot_job_runs WHERE task_id=?', (job['id'],)).fetchone()
                 if run_row is not None and run_row['stage'] == 'claimed' and run_row['attempt_id'] is None:
-                    manager.release_unstarted(run)
+                    try:
+                        manager.release_unstarted(run)
+                    except mgmt.LeaseError:
+                        manager.quarantine_expired(run, closed=ctx.closed, generation=generation)
+                        return job['id']
                     if generation:
                         manager.clear_task(generation)
                     return None
@@ -325,16 +330,17 @@ def process_one(home, state, *, generation=None, stop=None, executors=None):
                     manager.pause_stop(run, closed=ctx.closed, checkpoint=ctx.pending_checkpoint,
                                        generation=generation)
                 except mgmt.LeaseError:
-                    pass
+                    manager.quarantine_expired(run, closed=ctx.closed, generation=generation)
                 return job['id']
             if _stale(exc):
+                manager.quarantine_expired(run, closed=ctx.closed, generation=generation)
                 return job['id']
             status = ('needs_review' if not ctx.closed or code == 'needs_review' else
                       'cancelled' if code == 'cancelled' else 'failed')
             try:
                 manager.finish(run, status, None, code, closed=ctx.closed, generation=generation)
             except mgmt.LeaseError:
-                pass
+                manager.quarantine_expired(run, closed=ctx.closed, generation=generation)
     finally:
         manager.close()
     return job['id']

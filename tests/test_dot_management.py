@@ -1,6 +1,7 @@
 """Offline acceptance for management boundary, unified queries, leases, jobs and merge."""
 
 from pathlib import Path
+from contextlib import closing
 import json
 import shutil
 import sqlite3
@@ -149,6 +150,104 @@ class TaskLifecycleTests(unittest.TestCase):
     def job(self, ident):
         return operations.task_record(self.state.db, ident)
 
+    def test_main_dm_controls_thread_task_and_rule_but_not_unrelated_threads(self):
+        thread = 'thread:1.2'
+        task = self.call('vardnox_task_submit', {'task': 'thread work'}, thread)['after']
+        rule = self.call('vardnox_schedule_create', dict(
+            task='report', kind='cron', spec='0 9 * * *', timezone='UTC'), thread)['after']
+        for tool, obj in [('vardnox_task_update', task), ('vardnox_schedule_update', rule)]:
+            args = dict(id=obj['id'], version=1, action='pause')
+            with self.assertRaisesRegex(ValueError, 'object_not_visible'):
+                self.call(tool, args, 'thread:other')
+            result = self.call(tool, args)['after']
+            self.assertEqual((result['id'], result['status']), (obj['id'], 'paused'))
+        self.assertEqual(self.state.db.execute(
+            "SELECT DISTINCT scope FROM dot_owners").fetchall()[0][0], thread)
+
+    def test_old_lease_cannot_finish_resumed_job_or_touch_another_task(self):
+        task = self.call('vardnox_task_submit', {'task': 'resume'})['after']['id']
+        other = self.call('vardnox_task_submit', {'task': 'unrelated'})['after']['id']
+        manager = management.Management(self.home, self.state)
+        old = manager.claim(read_config(self.home))['run']
+        self.call('vardnox_task_update', dict(id=task, version=1, action='pause'))
+        manager.pause_stop(old, checkpoint='safe point')
+        self.call('vardnox_task_update', dict(id=task, version=self.job(task)['version'], action='resume'))
+        new = manager.claim(read_config(self.home))['run']
+        for stale in (old, dict(new, task_id=other)):
+            with self.assertRaises(management.LeaseError):
+                manager.finish(stale, 'succeeded', 'stale')
+        self.assertEqual((self.job(task)['status'], self.job(other)['status']), ('running', 'queued'))
+        manager.finish(new, 'succeeded', 'current')
+        self.assertTrue(manager.finish(new, 'succeeded', 'current')['duplicate'])
+        self.assertEqual(self.job(task)['result'], 'current')
+
+    def test_cancel_during_pause_wins_and_missing_checkpoint_does_not_lock_queue(self):
+        manager = management.Management(self.home, self.state)
+        for cancel in (False, True):
+            task = self.call('vardnox_task_submit', {'task': 'pause'})['after']['id']
+            run = manager.claim(read_config(self.home))['run']
+            self.call('vardnox_task_update', dict(id=task, version=1, action='pause'))
+            if cancel:
+                self.call('vardnox_task_update', dict(id=task, version=2, action='cancel'))
+            manager.pause_stop(run, closed=True, checkpoint='done' if cancel else None)
+            self.assertEqual(self.job(task)['status'], 'cancelled' if cancel else 'needs_review')
+            self.assertEqual(self.job(task)['process_closed'], 1)
+
+    def test_unstarted_resume_keeps_checkpoint_across_recovery_and_budget_race(self):
+        task = self.call('vardnox_task_submit', {'task': 'resume'})['after']['id']
+        manager = management.Management(self.home, self.state)
+        config = read_config(self.home)
+        initial = manager.claim(config)['run']
+        self.call('vardnox_task_update', dict(id=task, version=1, action='pause'))
+        manager.pause_stop(initial, checkpoint='step 1 done')
+        self.call('vardnox_task_update', dict(id=task, version=self.job(task)['version'], action='resume'))
+        for generation in (2, 3, 4):
+            run = manager.claim(config)['run']
+            self.assertEqual((run['id'], run['checkpoint'], run['lease_gen'], run['closed']),
+                             (initial['id'], 'step 1 done', generation, 0))
+            if generation == 2:
+                manager.release_unstarted(run)
+            elif generation == 3:
+                manager.recover()
+            else:
+                manager.finish(run, 'succeeded', 'done')
+
+    def test_run_cannot_report_progress_or_charge_another_task(self):
+        for title in ('first', 'second'):
+            self.call('vardnox_task_submit', {'task': title})
+        manager = management.Management(self.home, self.state)
+        config = read_config(self.home)
+        claimed = manager.claim(config)
+        run = claimed['run']
+        wrong_job = self.job(2)
+        with self.assertRaises(management.LeaseError):
+            manager.progress(run, wrong_job, claimed['source'], 'progress', '1')
+        with self.assertRaises(management.LeaseError):
+            manager.begin_execution(run, wrong_job, config)
+        self.assertEqual(self.state.db.execute('SELECT count(*) FROM call_attempts').fetchone()[0], 0)
+        self.assertIsNone(self.state.db.execute('SELECT progress FROM dot_runs').fetchone()[0])
+
+    def test_expired_execution_is_quarantined_after_verified_close(self):
+        first, second = [self.call('vardnox_task_submit', {'task': s})['after']['id']
+                         for s in ('first', 'second')]
+        def expire(ctx):
+            ctx.state.db.execute('UPDATE dot_runs SET lease_until=0 WHERE id=?', (ctx.run['id'],))
+            return 'late'
+        self.assertEqual(background.process_one(self.home, self.state, executors={'harness': expire}), first)
+        self.assertEqual((self.job(first)['status'], self.job(first)['result']), ('needs_review', None))
+        self.assertEqual(background.process_one(self.home, self.state,
+                                               executors={'harness': lambda ctx: 'ok'}), second)
+
+    def test_uncertain_executor_exit_must_not_release_the_slot(self):
+        first, second = [self.call('vardnox_task_submit', {'task': s})['after']['id']
+                         for s in ('first', 'second')]
+        with patch.object(background.executors, 'enabled', return_value=True), \
+                patch.object(background.executors, 'run_turn', side_effect=NativeError('needs_review')):
+            self.assertEqual(background.process_one(self.home, self.state), first)
+            self.assertEqual(self.job(first)['process_closed'], 0)
+            self.assertIsNone(background.process_one(self.home, self.state))
+            self.assertEqual(self.job(second)['status'], 'queued')
+
     def test_priority_claim_order_and_no_early_claim(self):
         now = time.time()
         low = self.call('vardnox_task_submit', {'task': 'low', 'due': now - 30, 'priority': 'low'})['after']['id']
@@ -277,6 +376,21 @@ class UnifiedQueryTests(unittest.TestCase):
         result = box.dispatch('vardnox_task_submit', {'task': text, **extra}, 'c')
         self.state.db.execute("UPDATE dot_inbox SET status='completed' WHERE id=?", (ident,))
         return result['after']['id']
+
+    def test_legacy_detail_and_runs_require_object_access(self):
+        task = self.submit(self.other_user, 'main', 'private marker')
+        self.state.db.execute("""INSERT INTO runs(task_id,owner,binding,business_key,goal_text,
+            status,limits,used,created,updated) VALUES(?,?,?,'unique','x','failed','{}','{}',1,1)""",
+            (task, self.other_user, 'other'))
+        box = Toolbox(self.home, self.state, self.owner, 'main')
+        self.assertFalse(box.dispatch('vardnox_runs', {'task_id': task}, 'r').get('legacy_runs'))
+        access.grant(self.state, self.owner, 'task', task, 'view')
+        self.assertNotIn('private marker', str(box.dispatch('vardnox_tasks', {'id': task}, 't')))
+        self.assertFalse(box.dispatch('vardnox_tasks', {'keyword': 'marker'}, 'kw')['tasks'])
+        access.grant(self.state, self.owner, 'task', task, 'read_result')
+        self.assertEqual(box.dispatch('vardnox_tasks', {'id': task}, 't')['tasks'][0]['task'], 'private marker')
+        access.revoke(self.state, self.owner, 'task', task, 'read_result')
+        self.assertNotIn('private marker', str(box.dispatch('vardnox_tasks', {'id': task}, 't')))
 
     def test_pagination_exact_lookup_and_authorization_boundaries(self):
         thread_ids = [self.submit(self.owner, 'thread:101.1', f'thread task {i}') for i in range(22)]
@@ -459,6 +573,7 @@ class ScheduleCalendarTests(unittest.TestCase):
 
 class ExternalJobTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch('socket.gethostname', return_value='host1'))
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         initialize(self.home)
         self.owner = store.owner_key(('A1', 'T1', 'U1', 'B1'), 'D1')
@@ -509,6 +624,32 @@ class ExternalJobTests(unittest.TestCase):
         ident = store.ingest(self.home, self.state, self.owner, 'main', 'ev-' + str(time.time_ns()), ident_text, thread_ts='1.1')
         self.state.db.execute("UPDATE dot_inbox SET status='running' WHERE id=?", (ident,))
         return ident, Toolbox(self.home, self.state, self.owner, 'main', inbox_id=ident, branch=1)
+
+    def test_no_local_command_for_another_host_or_changed_service_invocation(self):
+        self.config.write_text(self.config.read_text().replace('actions=[]', 'actions=["stop_current"]')
+                               .replace('key="collector", host="host1"', 'key="collector", host="elsewhere"'))
+        _, box = self.box()
+        self.units['backup.service'].update(ActiveState='active', MainPID='1', InvocationID='a'*32)
+        with patch.object(jobs, 'systemctl', side_effect=self.fake):
+            listed = {j['job_key']: j for j in box.dispatch('vardnox_jobs', {}, 'list')['jobs']}
+            self.assertEqual(listed['collector']['observation']['status'], 'unavailable')
+            denied = box.dispatch('vardnox_job_action', dict(job_key='collector', version=1,
+                                                              action='pause_future'), 'wrong-host')
+            self.assertEqual(denied['state'], 'failed')
+            self.assertFalse(any('vardnox-collector.timer' in call for call in self.calls))
+            args = dict(job_key='backup', version=1, action='stop_current')
+            with self.assertRaisesRegex(ValueError, 'invocation_required'):
+                box.dispatch('vardnox_job_action', args, 'missing')
+            args['invocation_id'] = listed['backup']['observation']['invocation_id']
+            self.units['backup.service']['InvocationID'] = 'b'*32
+            denied = box.dispatch('vardnox_job_action', args, 'changed')
+            self.assertEqual(denied['state'], 'failed')
+            self.assertFalse(any('stop' in call for call in self.calls))
+            args['invocation_id'] = 'b'*32
+            self.units['backup.service']['MainPID'] = '0'
+            done = box.dispatch('vardnox_job_action', args, 'current')
+            self.assertEqual(done['state'], 'applied')
+            self.assertEqual(self.calls.count(['--user', 'stop', 'backup.service']), 1)
 
     def test_registry_visibility_and_observation(self):
         ident, box = self.box()
@@ -586,6 +727,71 @@ class MergeTests(unittest.TestCase):
         state = State(home)
         return home, state
 
+    def test_independent_identical_tasks_keep_their_own_run_and_result(self):
+        sources = []
+        for name in ('first', 'second'):
+            home, state = self.legacy_home(name)
+            with closing(state.db) as db:
+                task = state.enqueue('same text', 100)
+                run = db.execute("""INSERT INTO runs(task_id,owner,binding,business_key,goal_text,
+                    status,limits,used,created,updated,result)
+                    VALUES(?,'owner','b',?,'x','succeeded','{}','{}',1,1,?)""", (task, name, name)).lastrowid
+                db.execute('UPDATE tasks SET run_id=? WHERE id=?', (run, task))
+            sources.append({'label': name, 'home': home})
+        dest = self.root / 'merged'
+        merge.merge(sources[:1], dest)
+        merge.merge(sources[1:], dest)
+        merge.merge(sources, dest)
+        with closing(sqlite3.connect(dest / 'tasks/state.sqlite3')) as db:
+            rows = db.execute("""SELECT m.source,r.result FROM dot_source_map m JOIN tasks t
+                ON m.kind='tasks' AND m.new_id=t.id JOIN runs r ON r.id=t.run_id AND r.task_id=t.id
+                ORDER BY m.source""").fetchall()
+            self.assertEqual(rows, [('first', 'first'), ('second', 'second')])
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'read-only'):
+                db.execute('UPDATE tasks SET task="changed" WHERE id=2')
+
+    def test_same_origin_divergence_stays_quarantined_across_reimports(self):
+        sources = []
+        for name in ('before', 'after'):
+            home, state = self.legacy_home(name)
+            with closing(state.db):
+                state.enqueue(name, 100)
+                if name == 'after':
+                    state.add_schedule('unverified branch', 'cron', '0 9 * * *', 1893456000)
+            sources.append({'label': name, 'origin': 'shared', 'home': home})
+        dest = self.root / 'merged'
+        merge.merge(sources[:1], dest)
+        for _ in range(2):
+            report = merge.merge(sources[1:], dest)
+            self.assertEqual([(r['source'], r['kind']) for r in report['conflicts']], [('after', 'tasks')])
+        with closing(sqlite3.connect(dest / 'tasks/state.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT task FROM tasks').fetchall(), [('before',)])
+            self.assertEqual(db.execute('SELECT count(*) FROM schedules').fetchone()[0], 0)
+
+    def test_script_version_rebound_by_source_and_inert_after_import(self):
+        sources = []
+        for name in ('first', 'second'):
+            home, state = self.chat_home(name)
+            with closing(state.db) as db:
+                db.execute("""INSERT INTO dot_inbox(owner,scope,event_id,branch,text,channel,thread_ts,created)
+                    VALUES(?,'main','ev',1,'save','D1','1.1',1)""", (name,))
+                db.execute("""INSERT INTO dot_script_versions(version,owner,scope,origin_inbox,name,
+                    description,code,input,digest,created,validated_run)
+                    VALUES('version',?,'main',1,'same','desc','print(1)','{}','original',1,7)""", (name,))
+                state.add_schedule(name, 'cron', '0 9 * * *', 1893456000)
+                db.execute("""INSERT INTO dot_schedule_meta(schedule_id,timezone,origin_inbox,script_version)
+                    VALUES(1,'UTC',1,'version')""")
+            sources.append({'label': name, 'home': home})
+        dest = self.root / 'merged'
+        for _ in range(2):
+            merge.merge(sources, dest)
+        with closing(sqlite3.connect(dest / 'tasks/state.sqlite3')) as db:
+            self.assertEqual(db.execute("""SELECT s.task,v.owner,i.owner FROM dot_schedule_meta m
+                JOIN schedules s ON m.schedule_id=s.id JOIN dot_script_versions v ON v.version=m.script_version
+                JOIN dot_inbox i ON i.id=m.origin_inbox AND i.id=v.origin_inbox
+                WHERE v.input IS NULL AND v.validated_run IS NULL AND m.status='paused'
+                ORDER BY s.task""").fetchall(), [('first',)*3, ('second',)*3])
+
     def test_merge_overlaps_independent_ids_conflicts_ledgers_and_idempotency(self):
         live, ls = self.legacy_home('v7-live')
         t1 = ls.enqueue('legacy task', 100)
@@ -625,7 +831,7 @@ class MergeTests(unittest.TestCase):
         report = merge.merge(sources, dest)
         self.assertEqual(report['conflicts'], [])
         self.assertEqual(len(report['sources']), 3)
-        with sqlite3.connect(dest / 'tasks/state.sqlite3') as db:
+        with closing(sqlite3.connect(dest / 'tasks/state.sqlite3')) as db:
             db.row_factory = sqlite3.Row
             tasks = db.execute('SELECT * FROM tasks ORDER BY id').fetchall()
             self.assertEqual(len(tasks), 3)
@@ -649,10 +855,11 @@ class MergeTests(unittest.TestCase):
             # Legacy records are immutable, source untouched.
             with self.assertRaisesRegex(sqlite3.IntegrityError, 'read-only'):
                 db.execute('UPDATE tasks SET status="queued"')
-        self.assertEqual(sqlite3.connect(snap).execute('SELECT count(*) FROM tasks').fetchone()[0], 1)
+        with closing(sqlite3.connect(snap)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM tasks').fetchone()[0], 1)
         # Second merge with identical sources is idempotent.
         second = merge.merge(sources, dest)
-        with sqlite3.connect(dest / 'tasks/state.sqlite3') as db:
+        with closing(sqlite3.connect(dest / 'tasks/state.sqlite3')) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM tasks').fetchone()[0], 3)
             self.assertEqual(db.execute('SELECT count(*) FROM schedules').fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT count(*) FROM policy_days WHERE day='2030-01-02'").fetchone()[0], 1)
@@ -663,9 +870,23 @@ class MergeTests(unittest.TestCase):
         third = merge.merge(sources, dest)
         self.assertEqual(len(third['conflicts']), 1)
         self.assertEqual(third['conflicts'][0]['source'], 'chat')
-        with sqlite3.connect(dest / 'tasks/state.sqlite3') as db:
+        with closing(sqlite3.connect(dest / 'tasks/state.sqlite3')) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM tasks WHERE task='diverged chat task'").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT status FROM dot_source_map WHERE source='chat' AND kind='tasks' AND old_id=1").fetchone()[0], 'conflict')
+
+    def test_rehearsal_reports_unmapped_run_and_effect_evidence(self):
+        home, state = self.chat_home('history')
+        with closing(state.db) as db:
+            task = state.enqueue('history', 0)
+            db.execute("""INSERT INTO dot_runs(task_id,status,stage,closed,created,updated)
+                VALUES(?,'succeeded','finished',1,1,1)""", (task,))
+            db.execute("""INSERT INTO dot_effects(business_key,run_id,task_id,digest,intent,status,
+                receipt,created,updated) VALUES('effect',1,?,'digest','intent','done','ack',1,1)""", (task,))
+        dest = self.root / 'merged'
+        for _ in range(2):
+            report = merge.merge([{'label': 'history', 'home': home}], dest)
+            self.assertEqual([(x['source'], x['table'], x['count']) for x in report['unresolved']],
+                             [('history', 'dot_runs', 1), ('history', 'dot_effects', 1)])
 
     def test_rollback_restores_when_clean_and_freezes_when_increments_exist(self):
         live, ls = self.legacy_home('v7')
@@ -673,20 +894,26 @@ class MergeTests(unittest.TestCase):
         ls.db.close()
         clean = self.root / 'clean-merge'
         merge.merge([{'label': 'v7', 'home': live}], clean)
+        with self.assertRaisesRegex(ValueError, 'rollback_source'):
+            merge.rollback_merge(clean, self.root / 'missing')
         result = merge.rollback_merge(clean, live)
         self.assertTrue(result['restored'])
+        self.assertIsNone(result['original_writable'])
         self.assertEqual(result['increments'], [])
-        with self.assertRaisesRegex(sqlite3.IntegrityError, 'frozen'):
-            sqlite3.connect(clean / 'tasks/state.sqlite3').execute("INSERT INTO tasks(task,due) VALUES('x',1)")
+        with closing(sqlite3.connect(clean / 'tasks/state.sqlite3')) as db:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'frozen'):
+                db.execute("INSERT INTO tasks(task,due) VALUES('x',1)")
 
         dirty = self.root / 'dirty-merge'
         merge.merge([{'label': 'v7', 'home': live}], dirty)
-        with sqlite3.connect(dirty / 'tasks/state.sqlite3') as db:
+        with closing(sqlite3.connect(dirty / 'tasks/state.sqlite3')) as db:
             db.execute("INSERT INTO tasks(task,due,queue_role) VALUES('new after switch',2,'research')")
             db.commit()
+        with self.assertRaisesRegex(ValueError, 'destination_changed'):
+            merge.merge([{'label': 'v7', 'home': live}], dirty)
         outcome = merge.rollback_merge(dirty, live)
         self.assertFalse(outcome['restored'])
         self.assertTrue(outcome['increments'])
-        with sqlite3.connect(dirty / 'tasks/state.sqlite3') as db:
+        with closing(sqlite3.connect(dirty / 'tasks/state.sqlite3')) as db:
             # New work is preserved read-only, never replaced by an old snapshot.
             self.assertEqual(db.execute("SELECT task FROM tasks WHERE task='new after switch'").fetchone()[0], 'new after switch')
