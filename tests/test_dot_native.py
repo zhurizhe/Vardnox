@@ -24,7 +24,7 @@ def stream(item, n):
              item={**item, "status": "in_progress", **(
                  {"content": []} if item["type"] == "message" else {"arguments": ""})}),
         dict(type="response.output_item.done", output_index=0, item=item),
-        dict(type="response.completed", response=dict(id=f"resp_{n}", status="completed", output=[item])),
+        dict(type="response.completed", response=dict(id=f"resp_{n}", status="completed", output=[item], usage=dict(input_tokens=7, output_tokens=3, total_tokens=10, input_tokens_details={"cached_tokens": 0}, output_tokens_details={"reasoning_tokens": 0}))),
     ]
     return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
 

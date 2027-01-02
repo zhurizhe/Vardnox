@@ -261,8 +261,8 @@ def transfer(source, destination, *, mode):
             src.row_factory = sqlite3.Row
             try:
                 version = src.execute('PRAGMA user_version').fetchone()[0]
-                if (mode == 'migrate' and version != 7) or (mode == 'copy' and version not in (8, 9)):
-                    raise ValueError('Expected schema v7 for migrate or v8/v9 for copy')
+                if (mode == 'migrate' and version != 7) or (mode == 'copy' and version not in (8, 9, 10)):
+                    raise ValueError('Expected schema v7 for migrate or v8/v9/v10 for copy')
                 manifest = dict(mode=mode, source_schema=version, source=str(source),
                                 execution_enabled=False, source_inventory=_inventory(src),
                                 warnings=['Native sessions and credentials are not portable.',
@@ -350,7 +350,7 @@ def freeze(home):
     """Preserve new effects and reject all future SQLite writes, never restore v7."""
     home = _home(home)
     with stopped(home) as (database, config, gate):
-        if gate.execute('PRAGMA user_version').fetchone()[0] not in (8, 9):
+        if gate.execute('PRAGMA user_version').fetchone()[0] not in (8, 9, 10):
             raise ValueError('Freeze requires a Dot v8/v9 ledger')
         receipt = dict(mode='frozen', execution_enabled=False,
                        inventory=_inventory(gate),

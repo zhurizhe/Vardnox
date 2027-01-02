@@ -118,7 +118,7 @@ def open_server(home: Path, config: dict, role: str, owner: str) -> AppServer:
     if not executable:
         raise NativeError("harness_unavailable")
     executable = str(Path(executable).resolve())
-    key = os.environ.get("VARDNOX_DOT_KEY")
+    key = getattr(config, "meter_credential", None) or os.environ.get("VARDNOX_DOT_KEY")
     if not key or "\n" in key or "\r" in key:
         raise NativeError("missing_credential")
     try:

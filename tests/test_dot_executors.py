@@ -100,6 +100,28 @@ research_user = "fakeresearch"
             return FakeApp(home, config, owner_tag)
         return factory
 
+    @unittest.skipUnless(os.environ.get('VARDNOX_TEST_CODEX'), 'real Codex binary not selected')
+    def test_metered_executor_real_turn(self):
+        from test_dot_native import loopback
+        fixture = loopback(self, self.root / 'fixture-profile')
+        self.config_path.write_text(self.config_path.read_text()
+            .replace('127.0.0.1:9999', f'127.0.0.1:{fixture.server_port}')
+            .replace('executable = "codex"', 'executable = ' + json.dumps(os.environ['VARDNOX_TEST_CODEX'])))
+        self.start()
+        self.spawn_executor('chat', self.chat_sock)
+        ident = store.ingest(self.home, self.state, self.owner, 'main', 'metered-exec', 'hello', thread_ts='1.1')
+        with patch.dict(os.environ, {'VARDNOX_DOT_KEY': 'trusted-fixture-secret'}):
+            session.process_one(self.home, self.state)
+        result = self.state.db.execute('SELECT status,response FROM dot_inbox WHERE id=?',(ident,)).fetchone()
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['response'], fixture.reply)
+        self.assertEqual(len(fixture.requests), 2)
+        usage = Toolbox(self.home, self.state, self.owner, 'main').usage(inbox=ident)
+        self.assertEqual(usage['reservations'], 1)
+        self.assertEqual(usage['upstream']['requests'], 2)
+        self.assertEqual(usage['upstream']['observed_input_tokens'], 14)
+        self.assertEqual(usage['upstream']['observed_output_tokens'], 6)
+
     def test_chat_turn_and_tool_callbacks_run_in_trusted_daemon(self):
         self.start()
         self.spawn_executor('chat', self.chat_sock)

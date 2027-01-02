@@ -288,7 +288,7 @@ def _import_into(home, source_specs, now, fresh):
                 with closing(sqlite3.connect(snapshot)) as src:
                     src.row_factory = sqlite3.Row
                     version = src.execute('PRAGMA user_version').fetchone()[0]
-                    if version not in (7, 8, 9):
+                    if version not in (7, 8, 9, 10):
                         raise ValueError('Unsupported source schema: ' + str(version))
                     report['sources'] = [item for item in report['sources'] if item['label'] != spec.label]
                     report['sources'].append({'label': spec.label, 'origin': spec.origin,
@@ -748,6 +748,23 @@ def _import_source(db, src, spec, version, report, now):
             new_id = imp.insert_row('transport_requests', row, keep_id=False)
             imp.record_map(spec.label, 'transport_requests', orig['id'], digest, 'transport_requests', new_id)
             maps.setdefault('transport_requests', {})[orig['id']] = new_id
+
+    if 'dot_upstream_requests' in tables:
+        for row in _select_source(src, 'dot_upstream_requests'):
+            orig = dict(row); new_id, digest, skip = mapped_identity('dot_upstream_requests', orig)
+            if skip:
+                maps.setdefault('dot_upstream_requests', {})[orig['id']] = new_id
+                continue
+            row = dict(orig)
+            row['request_id'] = spec.label + ':' + str(orig['request_id'])
+            row['task_id'] = remap('tasks', 'id', row['task_id'])
+            row['inbox_id'] = remap('dot_inbox', 'id', row['inbox_id'])
+            row['run_id'] = maps.get('dot_runs', {}).get(row['run_id']) # Unmerged run history stays in the source.
+            row['attempt_id'] = remap('dot_attempts' if row['role'] == 'chat' else 'call_attempts',
+                                      'id', row['attempt_id'])
+            new_id = imp.insert_row('dot_upstream_requests', row, keep_id=False)
+            imp.record_map(spec.label, 'dot_upstream_requests', orig['id'], digest, 'dot_upstream_requests', new_id)
+            maps.setdefault('dot_upstream_requests', {})[orig['id']] = new_id
 
     report.setdefault('imported', {})[spec.label] = {
         'tasks': len(maps.get('tasks', {})), 'schedules': len(maps.get('schedules', {})),

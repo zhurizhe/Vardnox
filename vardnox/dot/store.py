@@ -147,6 +147,22 @@ def migrate_v9(db):
     db.execute("PRAGMA user_version=9")
 
 
+def migrate_v10(db):
+    """Append-only native request receipts; never backfill unknown provider usage."""
+    db.execute("""CREATE TABLE dot_upstream_requests(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE,
+        role TEXT NOT NULL CHECK(role IN ('chat','research')),
+        attempt_id INTEGER NOT NULL, inbox_id INTEGER, task_id INTEGER, run_id INTEGER,
+        model TEXT NOT NULL, status TEXT NOT NULL,
+        http_status INTEGER, response_id TEXT, input_tokens INTEGER, output_tokens INTEGER,
+        created REAL NOT NULL, finished REAL,
+        CHECK ((role='chat' AND inbox_id IS NOT NULL AND task_id IS NULL AND run_id IS NULL)
+            OR (role='research' AND inbox_id IS NULL AND task_id IS NOT NULL)))""")
+    db.execute("CREATE INDEX dot_upstream_inbox ON dot_upstream_requests(inbox_id,id)")
+    db.execute("CREATE INDEX dot_upstream_task ON dot_upstream_requests(task_id,id)")
+    db.execute("PRAGMA user_version=10")
+
+
 def owner_key(binding, channel):
     if len(binding) != 4 or not all(isinstance(s, str) and s for s in (*binding, channel)):
         raise ValueError("invalid binding")

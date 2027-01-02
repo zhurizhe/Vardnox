@@ -651,6 +651,23 @@ class ExternalJobTests(unittest.TestCase):
             self.assertEqual(done['state'], 'applied')
             self.assertEqual(self.calls.count(['--user', 'stop', 'backup.service']), 1)
 
+    def test_relative_timer_preserves_monotonic_clock(self):
+        entry = dict(host='host1', scope='system', unit='vardnox-collector.timer', unit_kind='timer')
+        self.units[entry['unit']].update(NextElapseUSecRealtime='', NextElapseUSecMonotonic='4d 16h 3min 31.255098s')
+        result = jobs.observe(entry, self.fake)
+        self.assertIn('NextElapseUSecMonotonic', self.calls[-1][-1])
+        self.assertEqual(result['next_trigger'], '4d 16h 3min 31.255098s')
+        self.assertEqual(result['next_trigger_clock'], 'monotonic')
+        self.assertIsNone(result['next_trigger_realtime'])
+        self.units[entry['unit']].update(NextElapseUSecRealtime='Sun 2030-01-05 01:00:00 UTC')
+        result = jobs.observe(entry, self.fake)
+        self.assertEqual(result['next_trigger_clock'], 'realtime')
+        self.assertEqual(result['next_trigger_monotonic'], '4d 16h 3min 31.255098s')
+        self.units[entry['unit']].update(NextElapseUSecRealtime='n/a', NextElapseUSecMonotonic='0')
+        result = jobs.observe(entry, self.fake)
+        self.assertIsNone(result['next_trigger'])
+        self.assertIsNone(result['next_trigger_clock'])
+
     def test_registry_visibility_and_observation(self):
         ident, box = self.box()
         with patch.object(jobs, 'systemctl', side_effect=self.fake):

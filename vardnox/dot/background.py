@@ -13,7 +13,7 @@ import time
 from ..core.policy import Policy, utc_day
 from ..core.governance import execution_timeout, read_config
 from ..editions.app_server import NativeError
-from . import assets, budget, executors, management as mgmt, native, operations, store
+from . import assets, budget, executors, management as mgmt, metering, native, operations, store
 
 
 def _source(state, task_id):
@@ -222,7 +222,7 @@ def run_native(context, *, prompt=None):
     ctx.check()
     if ctx.run is not None:
         try:
-            ctx.manager.begin_execution(ctx.run, job, ctx.config)
+            attempt = ctx.manager.begin_execution(ctx.run, job, ctx.config)
         except mgmt.LeaseError as exc:
             raise NativeError(exc.code) from None
         except NativeError:
@@ -235,34 +235,36 @@ def run_native(context, *, prompt=None):
                              (attempt, len(job['supplement']), job['id']))
     owner = json.dumps([ctx.source['owner'], ctx.source['scope'], job['id']], separators=(',', ':'))
     ctx.closed = False
-    if executors.enabled(ctx.config):
+    with metering.transport(state, ctx.config, "research", attempt, ctx.timeout,
+                            task_id=job["id"], run_id=ctx.run["id"] if ctx.run else None) as metered:
+        if executors.enabled(ctx.config):
+            try:
+                reply = executors.run_turn(ctx.home, 'research', metered, owner,
+                                           prompt if prompt is not None else job['task'] + job['supplement'],
+                                           None, ctx.specs(), instructions, ctx.timeout,
+                                           ctx.dispatch, ctx.control, ctx.started)
+                ctx.closed = getattr(ctx, 'scripts_closed', True)
+            except NativeError as exc:
+                # A lost executor connection is not stop evidence.
+                ctx.closed = (getattr(ctx, 'scripts_closed', True)
+                              and exc.code not in ('needs_review', 'timeout', 'invalid_reply')
+                              and (ctx.stop_reason or '') not in ('needs_review',))
+                raise
+            return reply.text
         try:
-            reply = executors.run_turn(ctx.home, 'research', ctx.config, owner,
-                                       prompt if prompt is not None else job['task'] + job['supplement'],
-                                       None, ctx.specs(), instructions, ctx.timeout,
-                                       ctx.dispatch, ctx.control, ctx.started)
-            ctx.closed = getattr(ctx, 'scripts_closed', True)
+            app = native.open_server(ctx.home, metered, 'research', owner)
         except NativeError as exc:
-            # A lost executor connection is not stop evidence.
-            ctx.closed = (getattr(ctx, 'scripts_closed', True)
-                          and exc.code not in ('needs_review', 'timeout', 'invalid_reply')
-                          and (ctx.stop_reason or '') not in ('needs_review',))
+            # The constructor closes its own process on initialization failure.
+            ctx.closed = exc.code != 'needs_review'
             raise
-        return reply.text
-    try:
-        app = native.open_server(ctx.home, ctx.config, 'research', owner)
-    except NativeError as exc:
-        # The constructor closes its own process on initialization failure.
-        ctx.closed = exc.code != 'needs_review'
-        raise
-    try:
-        result = app.turn(prompt if prompt is not None else job['task'] + job['supplement'], None, ctx.specs(), instructions,
-                          ctx.dispatch, ctx.timeout, on_start=ctx.started, control=ctx.control)
-    finally:
-        # An interrupted turn or RPC acknowledgement is not stop evidence.
-        app.close()
-        ctx.closed = getattr(ctx, 'scripts_closed', True)
-    return result.text
+        try:
+            result = app.turn(prompt if prompt is not None else job['task'] + job['supplement'], None, ctx.specs(), instructions,
+                              ctx.dispatch, ctx.timeout, on_start=ctx.started, control=ctx.control)
+        finally:
+            # An interrupted turn or RPC acknowledgement is not stop evidence.
+            app.close()
+            ctx.closed = getattr(ctx, 'scripts_closed', True)
+        return result.text
 
 
 def _stale(error):

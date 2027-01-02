@@ -12,7 +12,7 @@ from .errors import HINTS
 from .policy import Policy
 from .schedule import advance_due, initial_due
 
-CURRENT_SCHEMA = 9
+CURRENT_SCHEMA = 10
 
 
 class State:
@@ -66,7 +66,7 @@ class State:
             raise RuntimeError("Dot requires explicit v8 migration; stop writers and back up first")
         # Read-only entry points open an existing home without upgrading it;
         # they must never rewrite a migrated database just to show status.
-        if migrate and version < (8 if dot else 7):
+        if migrate and version < (CURRENT_SCHEMA if dot else 7):
             # Two CLI processes may open an old home at the same time.
             with self.write_transaction():
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
@@ -98,6 +98,10 @@ class State:
                     from ..dot.store import migrate_v9
                     migrate_v9(self.db)
                     version = 9
+                if dot and version < 10:
+                    from ..dot.store import migrate_v10
+                    migrate_v10(self.db)
+                    version = 10
         if self.db.execute("PRAGMA user_version").fetchone()[0] >= 7:
             if self.role is not None and migrate:
                 with self.write_transaction():
@@ -109,7 +113,7 @@ class State:
             if self.role is not None and not split:
                 self.db.close()
                 raise ValueError("Shared task database must first be opened by a worker")
-        if self.db.execute("PRAGMA user_version").fetchone()[0] == 9:
+        if self.db.execute("PRAGMA user_version").fetchone()[0] >= 9:
             # Shared budget ledger; failure gates are role-scoped by the caller.
             self.policy = Policy(self.db, self.role)
         if restricted:

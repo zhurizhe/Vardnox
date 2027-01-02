@@ -90,7 +90,7 @@ class DotTests(unittest.TestCase):
         outbox.mark_sent(self.state.db, self.row(ident)["delivery_id"], "200.1", time.time())
 
     def test_schema_is_opt_in_and_existing_requires_explicit_migration(self):
-        self.assertEqual(self.state.db.execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(self.state.db.execute("PRAGMA user_version").fetchone()[0], 10)
         other = self.home / "legacy"
         initialize(other)
         old = State(other)
@@ -335,6 +335,12 @@ class NativeSessionTests(unittest.TestCase):
                 session.process_one(self.home, self.state)
             self.assertEqual(self.row(ident)["status"], "completed", dict(self.row(ident)))
             self.assertEqual(self.row(ident)["response"], endpoint.reply)
+            usage = Toolbox(self.home, self.state, self.owner, "main").usage(inbox=ident)
+            self.assertEqual(usage['reservations'], 1)
+            self.assertEqual(usage['upstream']['requests'], 2)
+            self.assertEqual(usage['upstream']['observed_input_tokens'], 14)
+            self.assertEqual(usage['upstream']['observed_output_tokens'], 6)
+            self.assertEqual(usage['upstream']['usage_unknown_requests'], 0)
             self.confirm(ident)
             self.assertEqual(endpoint.requests[-2]["input"][-1]["content"][0]["text"], text)
         self.assertEqual(self.row(1)["native_thread"], self.row(2)["native_thread"])

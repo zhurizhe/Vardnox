@@ -380,6 +380,7 @@ class Toolbox:
     # ---------------------------------------------------------------- usage
     def _usage_record(self, *, task_id=None, inbox=None):
         db = self.state.db
+        from . import metering
         now = time.time()
         result = {'observed_at': now, 'local_attempts': [], 'upstream': 'UNKNOWN',
                   'reservations': 0, 'provider_balance': 'UNKNOWN', 'balance_sampled_at': None}
@@ -404,6 +405,12 @@ class Toolbox:
                     result['upstream'] = {'source': 'transport_requests', 'requests': len({r['request_id'] for r in rows}),
                                           'settled_amount': sum(r['settled_amount'] or 0 for r in rows),
                                           'rows': rows}
+            native_usage = metering.summarize(db, task_id=task_id)
+            if native_usage is not None:
+                if has_transport:
+                    native_usage['legacy_transport'] = result['upstream']
+                result['upstream'] = native_usage
+                has_transport = True
             pure_script = job is not None and job.get('execution_mode') == 'script'
             if not has_transport:
                 if pure_script and not attempts:
@@ -415,7 +422,7 @@ class Toolbox:
                 "SELECT id,inbox_id,day,charged_at,outcome,error_code,finished_at FROM dot_attempts WHERE inbox_id=? ORDER BY id", (inbox,))]
             result['local_attempts'] = rows
             result['reservations'] = len(rows)
-            result['upstream'] = 'UNKNOWN'
+            result['upstream'] = metering.summarize(db, inbox_id=inbox) or 'UNKNOWN'
         return result
 
     def usage(self, task_id=None, inbox=None):

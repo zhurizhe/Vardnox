@@ -6,7 +6,7 @@ import time
 
 from ..core.governance import execution_timeout, read_config
 from ..editions.app_server import NativeError
-from . import assets, budget, executors, native, store
+from . import assets, budget, executors, metering, native, store
 from .tools import Toolbox
 
 
@@ -90,14 +90,15 @@ def process_one(home, state, *, stop=None):
                     return "interrupt" if item["control"] == "interrupt" else ("steer", item["text"][3:])
 
         profile_owner = json.dumps([row["owner"], row["scope"]], separators=(",", ":"))
-        if executors.enabled(config):
-            answer = executors.run_turn(home, "chat", config, profile_owner, row["text"], thread,
-                                        tools.specs(), instructions, timeout, tools.dispatch,
-                                        control, started)
-        else:
-            with native.open_server(home, config, "chat", profile_owner) as app:
-                answer = app.turn(row["text"], thread, tools.specs(), instructions, tools.dispatch,
-                                  timeout, on_start=started, control=control)
+        with metering.transport(state, config, "chat", attempt, timeout, inbox_id=row["id"]) as metered:
+            if executors.enabled(config):
+                answer = executors.run_turn(home, "chat", metered, profile_owner, row["text"], thread,
+                                            tools.specs(), instructions, timeout, tools.dispatch,
+                                            control, started)
+            else:
+                with native.open_server(home, metered, "chat", profile_owner) as app:
+                    answer = app.turn(row["text"], thread, tools.specs(), instructions, tools.dispatch,
+                                      timeout, on_start=started, control=control)
         # Recheck authority after a turn; a concurrent revocation must not leak its answer.
         if (read_config(home) != config or not store.authorised(home, row["owner"])
                 or assets.instructions(home, state, row['owner'], row['scope'])[1] != tools.asset_token):

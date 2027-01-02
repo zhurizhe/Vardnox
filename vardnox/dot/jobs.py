@@ -77,7 +77,7 @@ def observe(entry, runner=None):
     unit = entry['unit']
     scope = entry['scope']
     if entry['unit_kind'] == 'timer':
-        props = 'Id,ActiveState,SubState,UnitFileState,NextElapseUSecRealtime,LastTriggerUSec'
+        props = 'Id,ActiveState,SubState,UnitFileState,NextElapseUSecRealtime,NextElapseUSecMonotonic,LastTriggerUSec'
     else:
         props = 'Id,ActiveState,SubState,MainPID,InvocationID,ExecMainStartTimestamp,ExecMainStatus,Result,ActiveEnterTimestamp'
     cmd = (['--user'] if scope == 'user' else []) + ['show', unit, '--property=' + props]
@@ -94,9 +94,20 @@ def observe(entry, runner=None):
         'unit_file_state': data.get('UnitFileState'),
     }
     if entry['unit_kind'] == 'timer':
+        def timestamp(key):
+            value = (data.get(key) or '').strip()
+            return value if value.lower() not in ('', '0', 'n/a', 'infinity', 'never') else None
+
+        realtime = timestamp('NextElapseUSecRealtime')
+        monotonic = timestamp('NextElapseUSecMonotonic')
+        # systemd renders monotonic timestamps as elapsed time since boot, not
+        # wall-clock timestamps or time remaining. Preserve both clock domains;
+        # do not compare or convert them using the wall clock.
         observed.update(timer_enabled=data.get('UnitFileState') in ('enabled', 'enabled-runtime'),
-                        next_trigger=data.get('NextElapseUSecRealtime') or None,
-                        last_trigger=data.get('LastTriggerUSec') or None)
+                        next_trigger=realtime or monotonic,
+                        next_trigger_clock='realtime' if realtime else ('monotonic' if monotonic else None),
+                        next_trigger_realtime=realtime, next_trigger_monotonic=monotonic,
+                        last_trigger=timestamp('LastTriggerUSec'))
     else:
         try:
             pid = int(data.get('MainPID') or 0)

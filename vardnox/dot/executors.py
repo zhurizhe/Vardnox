@@ -466,7 +466,7 @@ def run_turn(home, role, config, owner, text, thread, specs, instructions, timeo
     server = _server(home)
     payload = {
         'kind': 'turn', 'role': role, 'config': _executor_config(config),
-        'credential': os.environ.get('VARDNOX_DOT_KEY'),
+        'credential': getattr(config, 'meter_credential', None) or os.environ.get('VARDNOX_DOT_KEY'),
         'owner': owner, 'text': text, 'thread': thread, 'specs': specs,
         'instructions': instructions, 'timeout': timeout,
     }
