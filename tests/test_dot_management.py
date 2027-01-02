@@ -864,11 +864,12 @@ class MergeTests(unittest.TestCase):
             self.assertTrue(all(r['status'] == 'paused' for r in db.execute('SELECT status FROM dot_schedule_meta')))
             self.assertEqual(db.execute('SELECT status FROM approvals').fetchone()[0], 'expired')
             self.assertEqual(db.execute('SELECT state FROM deliveries').fetchone()[0], 'unconfirmed')
-            # Ledgers recorded per source and not added together.
-            self.assertEqual(db.execute("SELECT used FROM policy_days WHERE day='2030-01-02'").fetchone()[0], 5)
+            # Duplicate snapshots of one origin are not added; independent origins are.
+            self.assertEqual(db.execute("SELECT used FROM policy_days WHERE day='2030-01-02'").fetchone()[0], 7)
             ledger = dict(report['ledger']['research']['2030-01-02'])
             self.assertEqual(ledger, {'v7-live': 2, 'v7-snap': 2, 'chat': 5})
-            self.assertEqual(report['ledger']['selected']['research']['2030-01-02'], 5)
+            self.assertEqual(report['ledger']['selected']['research']['2030-01-02'], 7)
+            self.assertEqual(report['ledger']['by_origin']['research']['2030-01-02'], {'legacy': 2, 'chat': 5})
             # Legacy records are immutable, source untouched.
             with self.assertRaisesRegex(sqlite3.IntegrityError, 'read-only'):
                 db.execute('UPDATE tasks SET status="queued"')
@@ -890,6 +891,48 @@ class MergeTests(unittest.TestCase):
         with closing(sqlite3.connect(dest / 'tasks/state.sqlite3')) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM tasks WHERE task='diverged chat task'").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT status FROM dot_source_map WHERE source='chat' AND kind='tasks' AND old_id=1").fetchone()[0], 'conflict')
+
+    def test_v8_chat_only_ledger_preserves_role_and_shared_budget(self):
+        research, rs = self.legacy_home('research-v7')
+        day = '2030-01-02'
+        with closing(rs.db) as db:
+            db.execute('INSERT INTO policy_days(day,used) VALUES(?,59)', (day,))
+        chat, cs = self.legacy_home('chat-v8')
+        with closing(cs.db) as db:
+            store.migrate(db)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 8)
+            db.execute('INSERT INTO policy_days(day,used) VALUES(?,8)', (day,))
+            for i in range(8):
+                ident = db.execute("""INSERT INTO dot_inbox(owner,scope,event_id,branch,text,
+                    channel,thread_ts,created,status) VALUES('owner','main',?,1,'chat','D1','t',1,'completed')""",
+                    (str(i),)).lastrowid
+                db.execute("INSERT INTO dot_attempts(inbox_id,day,charged_at,outcome) VALUES(?,?,1,'succeeded')",
+                           (ident, day))
+        snap = self.root / 'chat-copy.sqlite3'
+        with closing(sqlite3.connect(chat / 'tasks/state.sqlite3')) as src, closing(sqlite3.connect(snap)) as dst:
+            src.backup(dst)
+        sources = [{'label': 'research', 'home': research},
+                   {'label': 'chat', 'origin': 'chat', 'home': chat, 'legacy_policy_role': 'chat'},
+                   {'label': 'chat-copy', 'origin': 'chat', 'database': snap, 'legacy_policy_role': 'chat'}]
+        dest = self.root / 'mapped'
+        for _ in range(2):
+            report = merge.merge(sources, dest)
+            self.assertEqual(report['conflicts'], [])
+            self.assertEqual(report['ledger']['selected'], {'research': {day: 59}, 'chat': {day: 8}})
+        with closing(sqlite3.connect(dest / 'tasks/state.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT used FROM policy_days WHERE day=?', (day,)).fetchone()[0], 59)
+            self.assertEqual(db.execute('SELECT used FROM chat_policy_days WHERE day=?', (day,)).fetchone()[0], 8)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM dot_attempts').fetchone()[0], 8)
+        with self.assertRaisesRegex(ValueError, 'source_ledger_role_changed'):
+            merge.merge([{'label': 'chat', 'origin': 'chat', 'home': chat}], dest)
+        # A declared role must not override a mixed or inconsistent source.
+        with closing(sqlite3.connect(chat / 'tasks/state.sqlite3')) as db:
+            db.execute('UPDATE policy_days SET used=9 WHERE day=?', (day,))
+            db.commit()
+        bad = self.root / 'bad'
+        with self.assertRaisesRegex(ValueError, 'legacy_chat_ledger_attempt_mismatch'):
+            merge.merge(sources[:2], bad)
+        self.assertFalse(bad.exists())
 
     def test_rehearsal_reports_unmapped_run_and_effect_evidence(self):
         home, state = self.chat_home('history')

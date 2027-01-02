@@ -4,7 +4,8 @@ Sources may be stopped homes (including shared ``[task_queue]`` V7/V8 homes),
 or explicit SQLite snapshots. Sources are never modified. Identical records
 (common ancestry) are imported once; same source IDs with diverged content are
 reported as conflicts and never overwritten; independent sources with the same
-ID get distinct new IDs. Ledgers are recorded per source and never summed.
+ID get distinct new IDs. Ledgers are recorded per source; copies of one origin
+select the maximum, independent origins are added conservatively.
 Imported work is inert: no schedule triggers, no pending approval or delivery
 can execute. Unmapped execution evidence stays in the original source.
 """
@@ -59,11 +60,14 @@ class Source:
     def __init__(self, spec):
         if not isinstance(spec, dict) or not spec.get('label'):
             raise ValueError('source_requires_label')
-        unknown = set(spec) - {'label', 'origin', 'home', 'database'}
+        unknown = set(spec) - {'label', 'origin', 'home', 'database', 'legacy_policy_role'}
         if unknown:
             raise ValueError('invalid_source_field')
         self.label = spec['label']
         self.origin = spec.get('origin', spec['label'])
+        self.legacy_policy_role = spec.get('legacy_policy_role', 'research')
+        if self.legacy_policy_role not in ('research', 'chat'):
+            raise ValueError('invalid_legacy_policy_role')
         if not all(isinstance(value, str) and value.strip() for value in (self.label, self.origin)):
             raise ValueError('invalid_source_identity')
         if spec.get('home') is not None and spec.get('database') is not None:
@@ -264,7 +268,7 @@ def _import_into(home, source_specs, now, fresh):
         'mode': 'merge', 'created': now, 'execution_enabled': False,
         'sources': [], 'conflicts': [], 'unresolved': [], 'ledger': {}, 'warnings': [
             'Imported tasks and schedules are inert: no triggers, pending approvals or deliveries can execute.',
-            'Imported ledgers are recorded per source and never summed; selected day usage is the maximum.',
+            'Ledger copies of one origin use the maximum; independent origins are added, with source evidence retained.',
             'Conflicting versions from the same origin are listed and never merged or overwritten.',
         ],
     }
@@ -280,6 +284,8 @@ def _import_into(home, source_specs, now, fresh):
                 raise ValueError('destination_changed: preserve increments before reimport')
             for index, spec in enumerate(source_specs):
                 for item in report['sources']:
+                    if item['label'] == spec.label and item.get('legacy_policy_role', 'research') != spec.legacy_policy_role:
+                        raise ValueError('source_ledger_role_changed: use a new rehearsal')
                     if item['label'] == spec.label and item['origin'] != spec.origin:
                         raise ValueError('source_origin_changed')
                     if item['origin'] != spec.origin and Path(item['database']).resolve() == spec.database.resolve():
@@ -292,7 +298,8 @@ def _import_into(home, source_specs, now, fresh):
                         raise ValueError('Unsupported source schema: ' + str(version))
                     report['sources'] = [item for item in report['sources'] if item['label'] != spec.label]
                     report['sources'].append({'label': spec.label, 'origin': spec.origin,
-                                              'schema': version, 'database': str(spec.database)})
+                                              'schema': version, 'database': str(spec.database),
+                                              'legacy_policy_role': spec.legacy_policy_role})
                     if any(item['source'] == spec.label for item in report['conflicts']):
                         continue
                     db.execute('SAVEPOINT source_import')
@@ -733,14 +740,27 @@ def _import_source(db, src, spec, version, report, now):
                 VALUES(?,?,?,?,?,?)''', (new_inbox, orig['call_id'], orig['name'], orig['digest'],
                                          orig['receipt'], orig['created']))
 
-    # 8. router ledger evidence (copied ledgers never added)
+    # 8. router ledger evidence. Legacy V8 chat-only deployments charged the
+    # generic policy_days table. Only an explicit source declaration backed by
+    # exact, exclusively chat attempts may reclassify it; no guess by label.
+    if spec.legacy_policy_role == 'chat':
+        if (version != 8 or 'dot_attempts' not in tables or 'call_attempts' not in tables
+                or 'policy_days' not in tables
+                or src.execute('SELECT COUNT(*) FROM call_attempts').fetchone()[0] != 0
+                or ('chat_policy_days' in tables and src.execute(
+                    'SELECT COUNT(*) FROM chat_policy_days').fetchone()[0] != 0)):
+            raise ValueError('legacy_chat_ledger_not_exclusive')
+        billed = {r['day']: r['used'] for r in _select_source(src, 'policy_days') if r['used']}
+        attempts = dict(src.execute('SELECT day, COUNT(*) FROM dot_attempts GROUP BY day'))
+        if billed != attempts:
+            raise ValueError('legacy_chat_ledger_attempt_mismatch')
     for table in ('policy_days', 'chat_policy_days'):
         if table in tables:
+            ledger = 'chat' if table == 'chat_policy_days' else spec.legacy_policy_role
             for row in _select_source(src, table):
                 db.execute('''INSERT OR REPLACE INTO dot_ledger_import(source,ledger,day,used,imported)
                     VALUES(?,?,?,?,?)''',
-                           (spec.label, 'chat' if table == 'chat_policy_days' else 'research',
-                            row['day'], row['used'], now))
+                           (spec.label, ledger, row['day'], row['used'], now))
 
     # 9. quota/transport evidence (no tokens consumed, ids remapped)
     if 'quota_pools' in tables:
@@ -793,22 +813,27 @@ def _import_source(db, src, spec, version, report, now):
 
 
 def _select_ledgers(db, report):
-    """Maximum per-day usage per ledger; copied ledgers are never added."""
+    """Maximum per origin/day, sum independent origins, preserve each source."""
     result = {}
+    origins = {s['label']: s['origin'] for s in report['sources']}
     days = {}
-    for row in db.execute('SELECT ledger,day,used FROM dot_ledger_import'):
-        days.setdefault((row['ledger'], row['day']), {})
     for row in db.execute('SELECT source,ledger,day,used FROM dot_ledger_import ORDER BY day, ledger, source'):
         key = (row['ledger'], row['day'])
-        days[key][row['source']] = row['used']
+        origin = origins[row['source']]
+        by_origin = days.setdefault(key, {})
+        by_origin[origin] = max(by_origin.get(origin, 0), row['used'])
         result.setdefault(row['ledger'], {}).setdefault(row['day'], {})[row['source']] = row['used']
-    for (ledger, day), per_source in days.items():
-        selected = max(per_source.values()) if per_source else 0
+    for (ledger, day), by_origin in days.items():
+        selected = sum(by_origin.values())
         table = 'chat_policy_days' if ledger == 'chat' else 'policy_days'
         db.execute(f'INSERT INTO {table}(day,used) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET used=?',
                    (day, selected, selected))
     result['selected'] = {
-        ledger: {day: max(per_source.values()) for (item_ledger, day), per_source in days.items() if item_ledger == ledger}
+        ledger: {day: sum(by_origin.values()) for (item_ledger, day), by_origin in days.items() if item_ledger == ledger}
+        for ledger in ('research', 'chat')
+    }
+    result['by_origin'] = {
+        ledger: {day: by_origin for (item_ledger, day), by_origin in days.items() if item_ledger == ledger}
         for ledger in ('research', 'chat')
     }
     return result
@@ -895,7 +920,7 @@ def main(argv=None):
     actions = parser.add_subparsers(dest='action', required=True)
     merge_cmd = actions.add_parser('merge')
     merge_cmd.add_argument('--sources', type=Path, required=True,
-                           help='JSON list of {label, origin?, home?|database?}')
+                           help='JSON list of {label, origin?, legacy_policy_role?, home?|database?}')
     merge_cmd.add_argument('--destination', type=Path, required=True)
     rollback_cmd = actions.add_parser('rollback')
     rollback_cmd.add_argument('--destination', type=Path, required=True)
